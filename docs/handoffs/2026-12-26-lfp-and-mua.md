@@ -62,12 +62,17 @@ One hour of one synthetic Neuropixels 1.0 (384 channels, 83 GB of AP and 6.9 GB 
 |---|---|---|
 | Time | 1.3 min | 19.6 min |
 | Work of all threads | 4.5 min | 82 min |
-| Most memory | 8.4 GB | 8.4 GB |
+| Most memory, as built since | 2.3 GB | 2.2 GB |
 | File | 0.98 GB | 1.35 GB |
 
 - **Four probes take about 1.4 times the recording's length,** as the design expected: 11 hours for 8 hours. The daemon
-  makes one signal at a time, and its other stages wait while it does.
-- **The memory does not grow with the length:** a minute of recording took 8.3 GB for the MUA. It is the four threads'.
+  makes one signal at a time, and its other stages wait while it does. The next plan gives the long work a process of
+  its own.
+- **The memory does not grow with the length.** The hour was measured with pieces five times as long, which took 8.4 GB
+  for each signal, as two minutes of recording did. The pieces were then cut to 12 million values. That was measured
+  on two minutes: the memory in the table, at no cost in time (MUA 40 s against 42 s, LFP 2.6 s against 5.2 s, on a
+  machine others were using). The system's cache of the raw file is not counted. A test holds a whole probe under
+  3 GB (`tests/ephys/test_making.py`), and the plan's limit is 4.
 - **The LFP and the MUA of an hour are 2.3 GB**, against 4.1 GB uncompressed. The recording was five seconds of noise and a
   slow wave, repeated, so a real one may compress otherwise. While a signal is made, its values stand in a second file
   of 32-bit numbers: about 2.8 GB for an hour of LFP and 5.5 GB for an hour of MUA.

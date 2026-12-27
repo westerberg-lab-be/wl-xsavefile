@@ -290,11 +290,18 @@ def test_the_signals_wanted_are_those_of_the_filters_that_hold(sessions):
     for key, _serials in sessions.values():
         for segment in (ephys.SegmentConfig & key).keys():
             for band, kind in (("lf", "lfp"), ("ap", "mua")):
-                held = ephys.held_preprocessing(segment, band)
-                (found,) = (ephys._holding() & segment & {"paramset_type": f"preprocessing_{band}"}).keys()
-                assert found == held
+                _agree(segment, band)
                 (row,) = _rows(segment, kind=kind)
                 assert ephys.held_signal(segment, kind) == _where(row)
+
+
+def _agree(segment, band) -> dict:
+    """The row of `band`'s filters that holds, by both ways to ask for it."""
+    from wl_xsavefile.schema import ephys
+
+    (found,) = (ephys._holding() & segment & {"paramset_type": f"preprocessing_{band}"}).keys()
+    assert found == ephys.held_preprocessing(segment, band)
+    return found
 
 
 def test_a_persons_choice_makes_a_second_signal_that_holds_and_keeps_the_first(one, prefix):
@@ -315,9 +322,33 @@ def test_a_persons_choice_makes_a_second_signal_that_holds_and_keeps_the_first(o
     # The first set chosen again: nothing is to be made, and the newest choice holds, not the newest row.
     ephys.choose_preprocessing(segment, "ap", {})
     assert ephys.held_signal(segment, "mua") == _where(first) and ephys.signals_waiting(one) == (0, 0)
+    assert _agree(segment, "ap")["paramset_idx"] == first["paramset_idx"]
     ephys.choose_preprocessing(segment, "ap", {"labels": {7: "dead"}, "reference_mode": "none"})
     assert ephys.held_signal(segment, "mua") == _where(second)
+    assert _agree(segment, "ap")["paramset_idx"] == second["paramset_idx"]
     assert not ephys.Signal().key_source & one
+
+
+def test_of_two_rows_by_default_sets_the_first_holds_and_gets_the_signal(one, prefix, monkeypatch):
+    """A person asked for a later version's defaults, and took that back."""
+    from wl_xsavefile.schema import ephys
+
+    segment, before = _segment(one), _rows(one)
+    first = _agree(segment, "ap")
+    with monkeypatch.context() as patched:
+        _other_defaults(patched)
+        ephys.register_default_paramsets()
+        later = ephys.choose_preprocessing(segment, "ap", {"dead": -0.45})
+        ephys.Preprocessing.populate(segment)
+    assert _agree(segment, "ap") == later != first
+    try:
+        (ephys.PreprocessingChoice & later).delete(prompt=False)
+        assert len(ephys.Preprocessing & segment & "by_default" & {"paramset_type": "preprocessing_ap"}) == 2
+        assert _agree(segment, "ap") == first
+        _pass(prefix, one)
+        assert _rows(one) == before
+    finally:
+        (ephys.Preprocessing & later).delete(prompt=False)
 
 
 def test_a_change_of_the_defaults_does_not_touch_a_signal_that_is_made(one, prefix, monkeypatch):
@@ -347,6 +378,22 @@ def test_a_change_of_the_defaults_does_not_touch_a_signal_that_is_made(one, pref
         assert lfp["edge_ms"] == pytest.approx(2 * before[0]["edge_ms"], rel=0.05)
     assert ephys.held_signal(segment, "lfp") == _where(lfp)
     (ephys.Signal & _where(lfp)).delete(prompt=False)
+
+
+def test_a_file_that_is_not_the_one_written_is_not_read(one):
+    import shutil
+
+    from wl_xsavefile.ephys.signal_file import Damaged
+    from wl_xsavefile.schema import ephys
+
+    lfp, mua = _rows(one)
+    kept = ephys.signal_path(lfp).read_bytes()
+    try:
+        shutil.copyfile(ephys.signal_path(mua), ephys.signal_path(lfp))
+        with pytest.raises(Damaged):
+            ephys.open_signal(lfp)
+    finally:
+        ephys.signal_path(lfp).write_bytes(kept)
 
 
 # -- files and disks that fail ---------------------------------------------------------------------------------------

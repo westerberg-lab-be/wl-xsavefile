@@ -219,12 +219,13 @@ def test_a_forced_verified_session_is_freed_and_recorded(landed, prefix):
     assert _published(nas_root, key, session_dir).exists()  # the archive is untouched
 
 
-def _with_a_signal(session_dir, key) -> Path:
+def _with_a_signal(session_dir, key, prefix) -> Path:
     """The session's folder of signals, with a file in it and the row that names the file. Planted: this recording has
     too few channels for the filters."""
     from tests.identities import new_serial
     from wl_xsavefile.schema import core, ephys, paramset
 
+    ephys.activate(prefix=prefix)
     ephys.register_default_paramsets()
     core.Segment.populate({**key, "system": "spikeglx"})
     segment = (core.Segment & key & {"system": "spikeglx"}).keys()[0]
@@ -254,7 +255,7 @@ def test_freeing_takes_the_signals_and_their_rows_along(landed, prefix, capsys):
 
     session_dir, key, nas_root = _ready(landed, "rhsig1", prefix)
     size = sum(len(b) for b in _files(session_dir).values())
-    folder = _with_a_signal(session_dir, key)
+    folder = _with_a_signal(session_dir, key, prefix)
     capsys.readouterr()
 
     assert _reclaim(session_dir, nas_root, prefix) == 0
@@ -273,7 +274,7 @@ def test_a_freeing_that_does_not_happen_leaves_the_signals(landed, prefix, why):
     from wl_xsavefile.schema import ephys
 
     session_dir, key, nas_root = _ready(landed, f"rhsig{why[:3]}", prefix)
-    folder = _with_a_signal(session_dir, key)
+    folder = _with_a_signal(session_dir, key, prefix)
     if why == "refused":
         (session_dir / "late-notes.txt").write_text("added after archiving\n")
         assert _reclaim(session_dir, nas_root, prefix) == 1
@@ -288,7 +289,7 @@ def test_signals_that_could_not_be_removed_are_named(landed, prefix, capsys):
     from wl_xsavefile.archive import scratch
 
     session_dir, key, nas_root = _ready(landed, "rhsig4", prefix)
-    folder = _with_a_signal(session_dir, key)
+    folder = _with_a_signal(session_dir, key, prefix)
     remove = shutil.rmtree
 
     def refused(path, *args, **said):
@@ -308,7 +309,7 @@ def test_a_folder_of_signals_is_no_session_to_the_watcher(landed, prefix):
 
     session_dir, key = landed("rhsig5")
     _timing(key, prefix, tier="A")
-    folder = _with_a_signal(session_dir, key)
+    folder = _with_a_signal(session_dir, key, prefix)
     assert _candidate_dirs(session_dir.parent) == ([session_dir.resolve()], None)
     assert list(scan_once(session_dir.parent, prefix=prefix).outcomes) == [str(session_dir)]
     assert folder.is_dir()

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import tracemalloc
+
 import numpy as np
 import pytest
 
 from tests.ephys.recorded_run import AP_BIT_UV, LF_BIT_UV, write_run
 from tests.ephys.test_chain import AP_HZ, LF_HZ, N, _brain
+from wl_xsavefile.ephys import signals
 from wl_xsavefile.ephys.geometry import electrode_rows
 from wl_xsavefile.ephys.making import BAND_OF, Times, make
 from wl_xsavefile.ephys.params import PreprocessingApParams, PreprocessingLfParams, SignalParams
@@ -62,3 +65,29 @@ def test_a_probe_that_recorded_next_to_nothing_has_no_signal_and_says_so(tmp_pat
     problem, made = _made(tmp_path, kind, (0.001, 5.999))
     assert (problem, made) == ("no sample is clear of what the probe missed", None)
     assert not (tmp_path / "signal.h5").exists()
+
+
+@pytest.mark.parametrize(("kind", "seconds"), [("mua", 10), ("lfp", 100)])
+def test_a_whole_probe_takes_less_than_3_gb_at_any_length(tmp_path, monkeypatch, kind, seconds):
+    """The plan's limit is 4 GB for the process, and this counts only what is asked for: the process has some of its own,
+    and keeps some that was given back. The recording is long enough that every thread has a full piece."""
+    monkeypatch.setattr(signals, "_WORKERS", 4)
+    n, rng = 384, np.random.default_rng(0)
+    bits = {band: np.tile(rng.integers(-20, 21, (round(rate_hz), n)).astype(np.int16), (seconds if made_of else 1, 1))
+            for band, rate_hz, made_of in (("ap", AP_HZ, kind == "mua"), ("lf", LF_HZ, kind == "lfp"))}
+    values = bits[BAND_OF[kind]].size
+    assert values >= 4 * signals._PIECE_VALUES
+    run = write_run(tmp_path, bits["ap"], lf_bits=bits["lf"])
+    run.with_suffix(".meta").write_text("nSavedChans=1\n")
+    del bits
+    sites = [row for row in electrode_rows("NP1000") if row["electrode"] < n]
+    tracemalloc.start()
+    try:
+        problem, _made = make(
+            run, "spikeglx", "imec0", sites, PreprocessingLfParams() if kind == "lfp" else PreprocessingApParams(),
+            {k: ("good", False) for k in range(n)}, kind, SignalParams(), Times(None, 1.0, 0.0), tmp_path / "s.h5", {})
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert problem == ""
+    assert peak < 3e9

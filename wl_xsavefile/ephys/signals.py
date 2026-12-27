@@ -32,8 +32,9 @@ Kind = Literal["lfp", "mua"]
 LOWPASS_ORDER, BAND_ORDER = 4, 3
 #: Periods of the lowest corner read on each side of a piece. What is left there of anything before them is 1e-10.
 _MARGIN_PERIODS = 10
-#: Values, over all channels, that a piece is long: 230 MB as they are read.
-_PIECE_VALUES = 60_000_000
+#: Values, over all channels, that a piece is long: 46 MB as they are read. The chain and the filters take ten times that
+#: for each piece at work, and larger ones are no faster.
+_PIECE_VALUES = 12_000_000
 #: Channels filtered together, which keeps the 64-bit copy small.
 _TOGETHER = 32
 #: Two ways of cutting the work into pieces differ by up to 0.005 uV in the MUA, through the median and the margins of
@@ -79,12 +80,13 @@ def _every(rate_hz: float, kind: Kind, params: LfpParams | MuaParams) -> int:
 
 
 def pieces(recording: BaseRecording, kind: Kind, params: LfpParams | MuaParams, kept: Kept, *,
-           piece_s: float | None = None, workers: int = _WORKERS) -> Iterator[tuple[slice, np.ndarray]]:
+           piece_s: float | None = None, workers: int | None = None) -> Iterator[tuple[slice, np.ndarray]]:
     """The signal at `kept.sample`, a piece at a time and in order: which of them, and their values, (samples, channels)
     in float32 microvolts. `recording` is `ephys.filtered_recording`'s, with a line across its gaps (`gaps.bridged`).
 
-    The pieces are `piece_s` long, by default as long as `_PIECE_VALUES` makes them, and `workers` of them are worked on
-    at once."""
+    The pieces are `piece_s` long, by default as long as `_PIECE_VALUES` makes them, and `workers` of them, by default
+    `_WORKERS`, are worked on at once."""
+    workers = workers or _WORKERS
     rate_hz, n_samples = recording.get_sampling_frequency(), recording.get_num_samples()
     length = max(1, round(piece_s * rate_hz) if piece_s else _PIECE_VALUES // recording.get_num_channels())
     margin = round(_margin_s(kind, params) * rate_hz)
