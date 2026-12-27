@@ -183,6 +183,16 @@ def test_runs_in_which_the_probe_recorded_nothing(two):
     assert [part.state for part in parts] == ["no_samples", "no_samples"]
 
 
+def test_a_site_that_the_files_table_lacks(two):
+    """The table is made from the probe's own, so a column that has no row there has no place."""
+    from wl_xsavefile.nwb.gather import gather
+
+    activation, serials, _parts_ = two
+    (probe,) = [probe for probe in gather(activation).probes if probe["serial"] == serials[1]]
+    parts = _found(activation, {**probe, "electrodes": probe["electrodes"][1:]})
+    assert [part.state for part in parts] == ["sites_differ", "sites_differ"]
+
+
 def test_an_intan_that_stimulated(dj_conn, prefix, tmp_path_factory):
     """Placed by hand: no stage can place an Intan's probe yet."""
     from tests.schema.test_preprocessing import _place_by_hand, _stimulated
@@ -262,6 +272,20 @@ def test_what_was_planted_on_one_site_is_read_from_that_site_and_no_other(files,
                 assert got.times[row] == pytest.approx(at, abs=2.5e-3)
                 others = np.delete(size.max(axis=0), column)
                 assert size[row, column] > (3000 if kind == "lfp" else 200) and others.max() < size[row, column] / 3
+
+
+def test_each_probes_labels_in_the_file_are_those_of_its_own_channels(files, sessions):
+    from wl_xsavefile.nwb.read import read_session
+
+    signals = read_session(files["two"].path).signals
+    for serial, plan in zip(sessions["two"][1], (FIRST, SECOND), strict=True):
+        for kind in ("lfp", "mua"):
+            sites = signals[f"insertion-{2 - sessions['two'][1].index(serial)}", kind].electrodes
+            for label, planted in (("dead", plan.dead), ("noisy", plan.noise), ("outside_brain", plan.out)):
+                assert sorted(e for e, said in zip(sites["electrode"], sites[f"{kind}_label"]) if said == label) == sorted(
+                    on(planted))
+            assert sorted(e for e, made in zip(sites["electrode"], sites[f"{kind}_interpolated"]) if made) == sorted(
+                on((*plan.dead, *plan.noise)))
 
 
 def test_the_file_and_its_description_say_what_each_probe_has(files, sessions):
