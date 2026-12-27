@@ -228,7 +228,7 @@ Emitted in this order, always, except where noted:
 | `quarantined_7d` | `Quarantined (7 d)` | count of sessions quarantined in the last 7 days |
 | `stalled_transfers` | `Stalled transfers` | count of sessions incomplete and quiet for ≥ 2 h |
 | `walk_fault` | `Storage root scan` | **present only when the storage root could not be fully listed**: `root not fully scanned — <error>` |
-| `daemon_rest` | `Processing` | how the daemon's part that does everything but the next is getting on: `last pass ended <time> ago`, `at <step> for <time>`, or a fault: `has never run`, `no sign of life for <time>`, `no pass has come to its end for <time>` (limits: [`daemon.md`](daemon.md)) |
+| `daemon_rest` | `Processing` | how the daemon's part that does everything but the next is getting on: `last pass ended <time> ago`, `at <step> for <time>`, or a fault: `has never run`, `no sign of life for <time>`, `at <step> and no further for <time>`, `no pass has come to its end for <time>`, `its last sign of life is <time> in the future: a clock is wrong` (limits: [`daemon.md`](daemon.md)) |
 | `daemon_signals` | `Processing of the neural signals` | the same of the part that makes the LFP and the MUA, which may be at one step for hours |
 | `stuck_jobs` | `Stuck jobs` | `<n> stale reservation(s)`, or `not checked (no schema activated in this process)` |
 | `disk_headroom` | `Disk headroom` | `<n> GiB free (ok)` / `<n> GiB free (LOW)`, or `not measured — <error>` |

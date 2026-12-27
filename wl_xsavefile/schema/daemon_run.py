@@ -24,6 +24,7 @@ class DaemonRun(dj.Manual):
     doing = null            : varchar(64)   # the step it is at; null once the pass has ended, however it did
     about = ''              : varchar(255)  # whose, where the step is one session's
     doing_since = null      : datetime(6)
+    moved_at = null         : datetime(6)   # when it last got on, for a step that counts what it has done
     finished_at = null      : datetime(6)   # the end of the last whole pass
     unfinished_since = null : datetime(6)   # the first pass begun since then; null while there is none
     """

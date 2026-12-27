@@ -1521,7 +1521,7 @@ def gather_readings(
         disk_error = f"{type(exc).__name__}: {exc}"
 
     naive = landing.to_naive_utc(at)
-    parts = tuple((part, running.state(part, row, naive), running.fault(part, row, naive) is not None)
+    parts = tuple((part, running.state(row, naive), running.fault(row, naive) is not None)
                   for part, row in running.last_runs(prefix).items())
 
     return Readings(

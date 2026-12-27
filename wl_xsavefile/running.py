@@ -7,19 +7,25 @@ a pass that takes long can be told from one that has died. `faults` says which i
 the health that wl.works asks for.
 
 **The lock and the sign are kept on a connection of their own**, by a thread of their own. DataJoint's one is in use, or
-idle for hours, while a signal is made. MySQL frees the lock when that connection ends, so a killed pass holds none."""
+idle for hours, while a signal is made. MySQL frees the lock when that connection ends, so a killed pass holds none.
+
+**A lock can be lost**, with a connection that breaks. It is taken again within a minute, and where another has it by
+then, this pass ends at its next step (`Lost`). Whoever removes files asks at the last moment (`alone`)."""
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import datetime
 import logging
 import os
 import platform
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import datajoint as dj
+
+from wl_xsavefile import progress
 
 #: The parts, in the order in which a pass of both takes their locks.
 PARTS = ("rest", "signals")
@@ -30,12 +36,19 @@ _BEGIN_WAIT_S = 300
 
 #: A part that shows no sign for so long has stopped, or its timer has. The timers start one every quarter of an hour.
 QUIET = datetime.timedelta(hours=2)
-#: A pass that is at one step for so long is stuck. The longest known one is the MUA of a probe, a third of the
+#: The steps that say how they get on: they read and write whole files, and count each piece (`progress.py`). They may
+#: take as long as they need, and one that has done nothing for `QUIET` is stuck.
+COUNTED = frozenset({"archive", "freeing", "leaving the NAS"})
+#: Any other step is stuck after so long at one session. The longest known one is the MUA of a probe, a third of the
 #: recording's length: four hours for twelve.
 STEP = datetime.timedelta(hours=12)
+#: But for these. An NWB file holds the signals of every probe, is read whole again, and is copied to its share.
+LONGER = {"NWB files": datetime.timedelta(hours=36)}
 #: No pass came to its end for so long: it is killed each time, or it has too much to do. A day of recordings with four
-#: probes takes `signals` about half a day, so three such days may lie ready.
-UNFINISHED = {"rest": datetime.timedelta(hours=24), "signals": datetime.timedelta(hours=72)}
+#: probes takes `signals` about half a day, and `rest` as long to archive, so three such days may lie ready.
+UNFINISHED = datetime.timedelta(hours=72)
+#: Clocks differ by seconds. One that is so far ahead would hide for as long that a part has stopped.
+AHEAD = datetime.timedelta(minutes=10)
 
 _log = logging.getLogger(__name__)
 
@@ -44,19 +57,70 @@ class AlreadyRunning(Exception):
     """Another process is at this part, or is just beginning."""
 
 
+class Lost(Exception):
+    """This process held a part and does so no more: its connection broke, and another process has the part now."""
+
+
+class _Locks:
+    """The locks of some parts, on a connection of their own that a thread keeps and another asks."""
+
+    def __init__(self, parts: Sequence[str], connection: dj.Connection, prefix: str):
+        self._parts, self._connection, self._prefix = tuple(parts), connection, prefix
+        self._one_at_a_time = threading.Lock()
+        self._lost: str | None = None
+
+    @contextlib.contextmanager
+    def asked(self) -> Iterator[dj.Connection]:
+        if not self._one_at_a_time.acquire(timeout=_BEAT_S):
+            raise TimeoutError("the database does not answer")
+        try:
+            yield self._connection
+        finally:
+            self._one_at_a_time.release()
+
+    def keep(self) -> None:
+        """Take again what was lost with the connection, which DataJoint makes anew without a word. What another has by
+        now stays lost, whatever that one does next: it may have freed what is being read."""
+        with self.asked() as connection:
+            for part in self._parts:
+                if not _take(connection, lock_name(self._prefix, part), 0):
+                    self._lost = self._lost or part
+
+    def require(self) -> None:
+        """Raise `Lost` where a part was found lost."""
+        if self._lost:
+            raise Lost(f"the database connection broke, and another process is at the {self._lost} now")
+
+    def check(self) -> None:
+        """Ask the database now. Raises `Lost` unless every part is held."""
+        self.keep()
+        self.require()
+
+
 class Sign:
     """What a pass says of itself while it runs."""
 
     def __init__(self, parts: Sequence[str], connection: dj.Connection, prefix: str):
-        self._parts, self._connection, self._prefix = tuple(parts), connection, prefix
+        self._parts, self._prefix, self._locks = tuple(parts), prefix, _Locks(parts, connection, prefix)
         self._doing: tuple[str, str, datetime.datetime] = ("beginning", "", _now())
+        self._moved: tuple[int, datetime.datetime | None] = (0, None)
         self._changed, self._ended = threading.Event(), threading.Event()
         self._thread = threading.Thread(target=self._keep, name="wlxsf-sign", daemon=True)
 
     def doing(self, step: str, about: str = "") -> None:
-        """The pass is at `step` from now on, for the session `about`."""
-        self._doing = (step[:64], about[:255], _now())
+        """The pass is at `step` from now on, for the session `about`. Raises `Lost` where it must not go on."""
+        self._locks.require()
+        now = _now()
+        self._doing = (step[:64], about[:255], now)
+        self._moved = (progress.count(), now if step in COUNTED else None)
         self._changed.set()
+
+    def holds(self, part: str, prefix: str) -> bool:
+        """Whether `part` is this pass's, or was: `check` says."""
+        return part in self._parts and prefix == self._prefix
+
+    def check(self) -> None:
+        self._locks.check()
 
     def _keep(self) -> None:
         while not self._ended.is_set():
@@ -70,27 +134,31 @@ class Sign:
                 _log.warning("the daemon's sign of life could not be written: %s", error)
 
     def _beat(self) -> None:
-        # A connection that was lost took the locks along, and DataJoint makes a new one without a word.
-        for part in self._parts:
-            _take(self._connection, lock_name(self._prefix, part), 0)
-        self._write("alive_at = %s, doing = %s, about = %s, doing_since = %s", _now(), *self._doing)
+        self._locks.keep()
+        now, done, (before, moved_at) = _now(), progress.count(), self._moved
+        if moved_at is not None and done != before:
+            self._moved = (done, now)
+        self._write("alive_at = %s, doing = %s, about = %s, doing_since = %s, moved_at = %s", now, *self._doing,
+                    self._moved[1])
 
     def _write(self, assignments: str, *values) -> None:
         marks = ", ".join(["%s"] * len(self._parts))
-        self._connection.query(f"UPDATE {_table()} SET {assignments}"
-                               f" WHERE part IN ({marks}) AND host = %s AND pid = %s",
-                               args=(*values, *self._parts, platform.node(), os.getpid()))
+        with self._locks.asked() as connection:
+            connection.query(f"UPDATE {_table()} SET {assignments} WHERE part IN ({marks}) AND host = %s AND pid = %s",
+                             args=(*values, *self._parts, platform.node(), os.getpid()))
 
     def _begin(self) -> None:
         now = _now()
-        for part in self._parts:
-            self._connection.query(
-                f"INSERT INTO {_table()} (part, host, pid, started_at, alive_at, doing, doing_since, unfinished_since)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) AS new"
-                " ON DUPLICATE KEY UPDATE host = new.host, pid = new.pid, started_at = new.started_at, alive_at = new.alive_at, doing = new.doing, about = '',"
-                " doing_since = new.doing_since,"
-                f" unfinished_since = COALESCE({_table()}.unfinished_since, new.unfinished_since)",
-                args=(part, platform.node(), os.getpid(), now, now, self._doing[0], now, now))
+        with self._locks.asked() as connection:
+            for part in self._parts:
+                connection.query(
+                    f"INSERT INTO {_table()} (part, host, pid, started_at, alive_at, doing, doing_since,"
+                    " unfinished_since) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) AS new"
+                    " ON DUPLICATE KEY UPDATE host = new.host, pid = new.pid, started_at = new.started_at,"
+                    " alive_at = new.alive_at, doing = new.doing, about = '', doing_since = new.doing_since,"
+                    " moved_at = NULL,"
+                    f" unfinished_since = COALESCE({_table()}.unfinished_since, new.unfinished_since)",
+                    args=(part, platform.node(), os.getpid(), now, now, self._doing[0], now, now))
         self._thread.start()
 
     def _end(self, whole: bool) -> None:
@@ -101,8 +169,21 @@ class Sign:
             # The connection is still that thread's.
             raise TimeoutError("the database does not answer")
         now, whole_pass = _now(), ", finished_at = %s, unfinished_since = NULL" if whole else ""
-        self._write(f"alive_at = %s, doing = NULL, about = '', doing_since = NULL{whole_pass}",
+        self._write(f"alive_at = %s, doing = NULL, about = '', doing_since = NULL, moved_at = NULL{whole_pass}",
                     now, *((now,) if whole else ()))
+
+
+#: The pass that this process is at, in the thread that runs it.
+_AT: contextvars.ContextVar[Sign | None] = contextvars.ContextVar("wlxsf_pass", default=None)
+
+
+def at(step: str, about: Mapping | str) -> None:
+    """The daemon's pass is at `step` for `about`, a session's key or a name, where this is one: a command that a person
+    gave says nothing. Raises `Lost` where the pass must not go on, so it is called outside whatever keeps one
+    session's fault from the others."""
+    if (sign := _AT.get()) is not None:
+        sign.doing(step, about if isinstance(about, str) else
+                   f"{about['subject']} @ {about['session_datetime']:%Y-%m-%d %H:%M}")
 
 
 @contextlib.contextmanager
@@ -124,11 +205,12 @@ def running(parts: Sequence[str], prefix: str, prepare) -> Iterator[Sign]:
             connection.query("SELECT RELEASE_LOCK(%s)", args=(lock_name(prefix, "begin"),))
         sign = Sign(parts, connection, prefix)
         sign._begin()
-        whole = False
+        whole, before = False, _AT.set(sign)
         try:
             yield sign
             whole = True
         finally:
+            _AT.reset(before)
             try:
                 sign._end(whole)
             except Exception as error:  # noqa: BLE001 -- nor does it fail for that once its work is done
@@ -139,15 +221,42 @@ def running(parts: Sequence[str], prefix: str, prepare) -> Iterator[Sign]:
 
 
 @contextlib.contextmanager
-def without(part: str, prefix: str) -> Iterator[None]:
-    """Keep `part` from running for the block, or raise `AlreadyRunning` at once where it does."""
-    connection = _own_connection()
+def without(part: str, prefix: str) -> Iterator[Callable[[], None]]:
+    """Keep `part` from running for the block, or raise `AlreadyRunning` at once where it does. Yields what to call
+    before anything is removed: it raises `Lost` where the part has begun after all."""
+    connection, ended, thread = _own_connection(), threading.Event(), None
     try:
         if not _take(connection, lock_name(prefix, part), 0):
             raise AlreadyRunning(f"wlxsf daemon is at the {part} now")
-        yield
+        locks = _Locks((part,), connection, prefix)
+
+        def keep() -> None:
+            # The server ends a connection that nobody uses for some hours.
+            while not ended.wait(_BEAT_S):
+                try:
+                    locks.keep()
+                except Exception as error:  # noqa: BLE001 -- `check` asks again, and raises
+                    _log.warning("the lock on the daemon's part could not be looked at: %s", error)
+
+        thread = threading.Thread(target=keep, name="wlxsf-without", daemon=True)
+        thread.start()
+        yield locks.check
     finally:
-        _let_go(connection)
+        ended.set()
+        if thread is not None:
+            thread.join(_BEAT_S)
+        connection.close() if thread is not None and thread.is_alive() else _let_go(connection)
+
+
+@contextlib.contextmanager
+def alone(part: str, prefix: str) -> Iterator[Callable[[], None]]:
+    """`without`, or, in the pass that is at `part` itself, that pass's own hold of it."""
+    sign = _AT.get()
+    if sign is not None and sign.holds(part, prefix):
+        yield sign.check
+    else:
+        with without(part, prefix) as check:
+            yield check
 
 
 def lock_name(prefix: str, part: str) -> str:
@@ -189,31 +298,40 @@ def _now() -> datetime.datetime:
 
 
 def last_runs(prefix: str) -> dict[str, dict | None]:
-    """Each part's row, or None for one that has never run. Reads only."""
+    """Each part's row, or None for one that has never run. Reads only, so where no pass has made the table yet it is
+    not made here: who asks may not be allowed to."""
     from wl_xsavefile.schema import daemon_run
 
+    if not dj.conn().query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = %s AND table_name = %s",
+                           args=(f"{prefix}daemon_run", daemon_run.DaemonRun.table_name)).fetchone()[0]:
+        return dict.fromkeys(PARTS)
     daemon_run.activate(prefix=prefix)
     rows = {row["part"]: row for row in daemon_run.DaemonRun().to_dicts()}
     return {part: rows.get(part) for part in PARTS}
 
 
-def fault(part: str, row: Mapping | None, now: datetime.datetime) -> str | None:
-    """What is wrong with `part`, whose row is `row`, at `now` (naive UTC). None where nothing is."""
+def fault(row: Mapping | None, now: datetime.datetime) -> str | None:
+    """What is wrong with a part, whose row is `row`, at `now` (naive UTC). None where nothing is."""
     if row is None:
         return "has never run"
+    if row["alive_at"] - now > AHEAD:
+        return f"its last sign of life is {_long(row['alive_at'] - now)} in the future: a clock is wrong"
     if now - row["alive_at"] > QUIET:
         during = f", and it was at {row['doing']} then" if row["doing"] else ""
         return f"no sign of life for {_long(now - row['alive_at'])}{during}"
-    if row["doing"] and now - row["doing_since"] > STEP:
+    if row["doing"] and row["moved_at"]:
+        if now - row["moved_at"] > QUIET:
+            return f"at {row['doing']} and no further for {_long(now - row['moved_at'])}"
+    elif row["doing"] and now - row["doing_since"] > LONGER.get(row["doing"], STEP):
         return f"at {row['doing']} for {_long(now - row['doing_since'])}"
-    if row["unfinished_since"] and now - row["unfinished_since"] > UNFINISHED[part]:
+    if row["unfinished_since"] and now - row["unfinished_since"] > UNFINISHED:
         return f"no pass has come to its end for {_long(now - row['unfinished_since'])}"
     return None
 
 
-def state(part: str, row: Mapping | None, now: datetime.datetime) -> str:
+def state(row: Mapping | None, now: datetime.datetime) -> str:
     """The fault, or else how it is getting on."""
-    if found := fault(part, row, now):
+    if found := fault(row, now):
         return found
     if row["doing"]:
         return f"at {row['doing']} for {_long(now - row['doing_since'])}"

@@ -46,7 +46,7 @@ def _base_readings(**overrides) -> Readings:
 def daemon_rows(monkeypatch) -> dict:
     """Both parts of the daemon came to their end just now, unless a test says otherwise: nobody runs it here."""
     now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
-    row = {"started_at": now, "alive_at": now, "doing": None, "doing_since": None, "finished_at": now,
+    row = {"started_at": now, "alive_at": now, "doing": None, "doing_since": None, "moved_at": None, "finished_at": now,
            "unfinished_since": None}
     rows = {"rest": dict(row), "signals": dict(row)}
     monkeypatch.setattr("wl_xsavefile.running.last_runs", lambda _prefix: rows)

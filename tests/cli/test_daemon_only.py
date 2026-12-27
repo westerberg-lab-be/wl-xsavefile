@@ -66,3 +66,16 @@ def test_a_part_at_work_already_is_said_in_a_line(monkeypatch, capsys):
     monkeypatch.setattr(daemon, "run_once", busy)
     assert main(["daemon", "--only", "rest"]) == 1
     assert capsys.readouterr().out == "refusing to run: another wlxsf daemon is at the rest already\n"
+
+
+def test_a_pass_that_lost_its_part_is_said_in_a_line(monkeypatch, capsys):
+    from wl_xsavefile import daemon
+    from wl_xsavefile.running import Lost
+
+    def lost(**_said):
+        raise Lost("the database connection broke, and another process is at the rest now")
+
+    monkeypatch.setattr(daemon, "run_once", lost)
+    assert main(["daemon", "--only", "rest"]) == 1
+    assert capsys.readouterr().out == (
+        "stopped before its end: the database connection broke, and another process is at the rest now\n")

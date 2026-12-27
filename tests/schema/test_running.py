@@ -10,7 +10,7 @@ import pytest
 
 from tests.other_process import other_process
 from wl_xsavefile import running
-from wl_xsavefile.running import AlreadyRunning, fault, state
+from wl_xsavefile.running import AlreadyRunning, Lost, fault, state
 
 NOW = datetime.datetime(2027, 3, 1, 12)
 
@@ -29,7 +29,7 @@ def _ago(**time) -> datetime.datetime:
 
 def _row(**said) -> dict:
     return {"started_at": _ago(minutes=20), "alive_at": _ago(minutes=10), "doing": None, "about": "",
-            "doing_since": None, "finished_at": _ago(minutes=10), "unfinished_since": None, **said}
+            "doing_since": None, "moved_at": None, "finished_at": _ago(minutes=10), "unfinished_since": None, **said}
 
 
 def _busy(**said) -> dict:
@@ -37,32 +37,42 @@ def _busy(**said) -> dict:
                    "unfinished_since": _ago(minutes=50), **said})
 
 
-@pytest.mark.parametrize(("part", "row", "wrong", "words"), [
-    ("rest", None, True, "has never run"),
-    ("rest", _row(), False, "last pass ended 10 min ago"),
-    ("signals", _busy(), False, "at Signal for 40 min"),
-    ("signals", _row(finished_at=None, unfinished_since=_ago(minutes=20)), False, "last pass was stopped 10 min ago"),
-    ("signals", _row(finished_at=_ago(hours=3), unfinished_since=_ago(minutes=20)), False,
+@pytest.mark.parametrize(("row", "wrong", "words"), [
+    (None, True, "has never run"),
+    (_row(), False, "last pass ended 10 min ago"),
+    (_busy(), False, "at Signal for 40 min"),
+    (_row(finished_at=None, unfinished_since=_ago(minutes=20)), False, "last pass was stopped 10 min ago"),
+    (_row(finished_at=_ago(hours=3), unfinished_since=_ago(minutes=20)), False,
      "last pass was stopped 10 min ago"),
     # The timer stopped, or the process did.
-    ("rest", _row(alive_at=_ago(hours=2, minutes=1), finished_at=_ago(hours=2, minutes=1)), True,
+    (_row(alive_at=_ago(hours=2, minutes=1), finished_at=_ago(hours=2, minutes=1)), True,
      "no sign of life for 2 h"),
-    ("rest", _row(started_at=_ago(hours=2), alive_at=_ago(minutes=119), finished_at=_ago(minutes=119)), False,
+    (_row(started_at=_ago(hours=2), alive_at=_ago(minutes=119), finished_at=_ago(minutes=119)), False,
      "last pass ended 119 min ago"),
-    ("signals", _busy(alive_at=_ago(hours=5)), True, "no sign of life for 5 h, and it was at Signal then"),
+    (_busy(alive_at=_ago(hours=5)), True, "no sign of life for 5 h, and it was at Signal then"),
     # Alive, and at one probe for hours, which it may take, or for half a day.
-    ("signals", _busy(doing_since=_ago(hours=11)), False, "at Signal for 11 h"),
-    ("signals", _busy(doing_since=_ago(hours=13)), True, "at Signal for 13 h"),
+    (_busy(doing_since=_ago(hours=11)), False, "at Signal for 11 h"),
+    (_busy(doing_since=_ago(hours=13)), True, "at Signal for 13 h"),
     # Killed in each pass, or never through with what it has to do.
-    ("rest", _busy(unfinished_since=_ago(hours=23)), False, "at Signal for 40 min"),
-    ("rest", _busy(unfinished_since=_ago(hours=25)), True, "no pass has come to its end for 25 h"),
-    ("rest", _row(unfinished_since=_ago(hours=25)), True, "no pass has come to its end for 25 h"),
-    ("signals", _busy(unfinished_since=_ago(hours=71)), False, "at Signal for 40 min"),
-    ("signals", _busy(unfinished_since=_ago(hours=100)), True, "no pass has come to its end for 4 days"),
+    (_busy(unfinished_since=_ago(hours=71)), False, "at Signal for 40 min"),
+    (_busy(unfinished_since=_ago(hours=100)), True, "no pass has come to its end for 4 days"),
+    (_row(unfinished_since=_ago(hours=100)), True, "no pass has come to its end for 4 days"),
+    (_busy(unfinished_since=_ago(hours=71)), False, "at Signal for 40 min"),
+    (_busy(unfinished_since=_ago(hours=100)), True, "no pass has come to its end for 4 days"),
+    # The four probes of one session of eight hours take six to archive, and may take more: it says that it gets on.
+    (_busy(doing="archive", doing_since=_ago(hours=50), moved_at=_ago(minutes=2)), False, "at archive for 50 h"),
+    (_busy(doing="archive", doing_since=_ago(hours=5), moved_at=_ago(hours=2, minutes=1)), True,
+     "at archive and no further for 2 h"),
+    # That one does not.
+    (_busy(doing="NWB files", doing_since=_ago(hours=35)), False, "at NWB files for 35 h"),
+    (_busy(doing="NWB files", doing_since=_ago(hours=37)), True, "at NWB files for 37 h"),
+    # A clock that is ahead would hide that it stopped.
+    (_row(alive_at=_ago(minutes=-9)), False, "last pass ended 10 min ago"),
+    (_row(alive_at=_ago(minutes=-11)), True, "its last sign of life is 11 min in the future: a clock is wrong"),
 ])
-def test_how_a_part_is_getting_on(part, row, wrong, words):
-    assert state(part, row, NOW) == words
-    assert fault(part, row, NOW) == (words if wrong else None)
+def test_how_a_part_is_getting_on(row, wrong, words):
+    assert state(row, NOW) == words
+    assert fault(row, NOW) == (words if wrong else None)
 
 
 @pytest.fixture
@@ -170,6 +180,115 @@ def test_a_lost_connection_is_made_again_and_the_lock_taken_again(activated, mon
         since = running.last_runs(activated)["signals"]["alive_at"]
         _until(lambda: running.last_runs(activated)["signals"]["alive_at"] > since)
     assert _free(activated, "signals") and running.last_runs(activated)["signals"]["finished_at"]
+
+
+def _break(prefix, part) -> None:
+    """End the connection that holds the lock of `part`, as a network that drops does."""
+    import datajoint as dj
+
+    connection = dj.conn()
+    holder = connection.query("SELECT IS_USED_LOCK(%s)", args=(running.lock_name(prefix, part),)).fetchone()[0]
+    connection.query(f"KILL {int(holder)}")
+    _until(lambda: _free(prefix, part))
+
+
+def test_a_pass_whose_lock_another_has_by_now_ends_at_its_next_step(activated, monkeypatch):
+    """The other may have freed what this one is reading, so it stays lost when that one has ended."""
+    with pytest.raises(Lost, match="at the rest now"), _runs(activated, "rest") as sign:
+        _break(activated, "rest")
+        with other_process(_HOLDS, activated, "rest") as other:
+            assert other.hears() == "running"
+            sign.doing("links")  # It was not looked at yet.
+            sign._locks.keep()
+            other.tell()
+            assert other.ends() == 0
+        for go_on in (lambda: sign.doing("listing"), lambda: running.at("archive", "a folder"), sign.check):
+            with pytest.raises(Lost):
+                go_on()
+        running.at("archive", "a folder")
+    assert running.last_runs(activated)["rest"]["pid"] == other.pid
+
+
+def test_the_beat_finds_that_the_lock_is_lost(activated, monkeypatch):
+    with _runs(activated, "rest") as sign:
+        _break(activated, "rest")
+        with running.without("rest", activated):
+            monkeypatch.setattr(running, "_BEAT_S", 0.1)
+            sign._changed.set()
+            _until(lambda: sign._locks._lost == "rest")
+
+
+def test_what_keeps_a_part_from_running_says_when_it_does_no_more(activated):
+    with running.without("rest", activated) as check:
+        check()
+        _break(activated, "rest")
+        check()  # Nobody took it, so it has it again.
+        assert not _free(activated, "rest")
+        _break(activated, "rest")
+        with other_process(_HOLDS, activated, "rest") as other:
+            assert other.hears() == "running"
+            with pytest.raises(Lost):
+                check()
+            other.tell()
+            assert other.ends() == 0
+        with pytest.raises(Lost):
+            check()
+    assert _free(activated, "rest")
+
+
+def test_what_keeps_a_part_from_running_outlives_the_servers_patience(activated, monkeypatch):
+    """Which is eight hours, for a connection that is not used."""
+    made = running._own_connection
+
+    def impatient():
+        connection = made()
+        connection.query("SET SESSION wait_timeout = 1")
+        return connection
+
+    monkeypatch.setattr(running, "_own_connection", impatient)
+    monkeypatch.setattr(running, "_BEAT_S", 0.2)
+    with running.without("rest", activated):
+        time.sleep(2.5)
+        assert not _free(activated, "rest")
+
+
+def test_the_pass_itself_keeps_its_part_and_takes_no_second_lock(activated):
+    with _runs(activated, "rest") as sign, running.alone("rest", activated) as check:
+        assert check == sign.check
+        check()
+    with _runs(activated, "signals") as sign, running.alone("rest", activated) as check:
+        assert check != sign.check and not _free(activated, "rest")
+
+
+def test_a_step_that_counts_says_when_it_last_got_on(activated, monkeypatch):
+    from wl_xsavefile import progress
+
+    def row() -> dict:
+        return running.last_runs(activated)["rest"]
+
+    monkeypatch.setattr(running, "_BEAT_S", 0.1)
+    with _runs(activated, "rest"):
+        running.at("archive", {"subject": "one", "session_datetime": NOW})
+        _until(lambda: row()["doing"] == "archive")
+        first = row()
+        assert first["about"] == "one @ 2027-03-01 12:00" and first["moved_at"] == first["doing_since"]
+        _until(lambda: row()["alive_at"] > first["alive_at"])
+        assert row()["moved_at"] == first["moved_at"]
+        progress.moved()
+        _until(lambda: row()["moved_at"] > first["moved_at"])
+        running.at("links", "")
+        _until(lambda: row()["doing"] == "links")
+        progress.moved()
+        time.sleep(0.3)
+        assert row()["moved_at"] is None
+    running.at("links", "")  # No pass, and nothing to say.
+    assert row()["doing"] is None
+
+
+def test_who_may_only_read_is_told_that_nothing_has_run_yet(dj_conn):
+    """`/health` asks. The schema is the first pass's to make."""
+    assert running.last_runs("never_") == {"rest": None, "signals": None}
+    assert not dj_conn.query("SHOW DATABASES LIKE 'never\\_%%'").fetchall()
 
 
 def test_two_that_begin_together_make_the_tables_one_after_the_other(activated, monkeypatch):

@@ -19,6 +19,7 @@ test_the_daemon_frees_only_through_automatic_reclamation`).
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import os
 import shutil
@@ -187,41 +188,44 @@ def free_session(
     computation of another process begins on it, and `StillRead` is raised
     where one is at it. The daemon's part `rest` reads sessions as well, for
     minutes and without holding them: it frees in a pass of its own, after
-    that. So a person's freeing keeps it from running, and is refused while
-    it does.
+    that. So whoever else frees keeps it from running, and is refused while
+    it does. The proof can take hours, and a lock goes with a connection that
+    breaks, so whether it is still held is asked again before anything is
+    removed.
     """
-    from wl_xsavefile.running import AlreadyRunning, without
+    from wl_xsavefile.running import AlreadyRunning, Lost, alone
 
-    if freed_by == "person":
-        try:
-            with without("rest", prefix):
-                return _free_unread(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
-        except AlreadyRunning as exc:
-            raise StillRead(f"{session_dir}: {exc}, and may be reading it; try again when that pass has ended") from exc
-    return _free_unread(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
+    try:
+        with alone("rest", prefix) as check:
+            return _free_unread(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by, check=check)
+    except (AlreadyRunning, Lost) as exc:
+        raise StillRead(f"{session_dir}: {exc}, and may be reading it; try again when that pass has ended, or stop "
+                        "`wlxsf daemon --only rest` first") from exc
 
 
-def _free_unread(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, freed_by: str) -> int:
+def _free_unread(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, freed_by: str,
+                 check: Callable[[], None]) -> int:
     """`free_session`, unless a computation is reading the session."""
     from wl_xsavefile.archive.in_use import InUse, moving
 
-    try:
-        with moving(Path(session_dir)):
-            return _free_held(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
-    except InUse as exc:
-        raise StillRead(
-            f"{session_dir}: a computation is reading its files, or it is being freed already; try again when "
-            "that is done, or stop `wlxsf daemon --only signals` first"
-        ) from exc
-    except (FileNotFoundError, NotADirectoryError):
-        if Path(session_dir).is_dir():
-            raise
-    # Not there, so there is nothing to hold: the checks say what is wrong.
-    return _free_held(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(moving(Path(session_dir)))
+        except InUse as exc:
+            raise StillRead(
+                f"{session_dir}: a computation is reading its files, or it is being freed already; try again when "
+                "that is done, or stop `wlxsf daemon --only signals` first"
+            ) from exc
+        except (FileNotFoundError, NotADirectoryError):
+            if Path(session_dir).is_dir():
+                raise
+            # Not there, so there is nothing to hold: the checks say what is wrong.
+        return _free_held(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by, check=check)
 
 
-def _free_held(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, freed_by: str) -> int:
-    """`free_session`, its folder held."""
+def _free_held(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, freed_by: str,
+               check: Callable[[], None]) -> int:
+    """`free_session`, its folder held. `check` is called before anything is removed."""
     from wl_xsavefile.archive import reclaim
     from wl_xsavefile.archive.proof import prove_artifact
     from wl_xsavefile.archive.verify import _expected_digests, hash_reconstruction, stored_sizes
@@ -328,6 +332,7 @@ def _free_held(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, fre
         )
 
     ephys.activate(prefix=prefix)
+    check()
     remove_through_staging(session_dir, record, beside=ephys.signals_dir(session_dir))
     return bytes_freed
 

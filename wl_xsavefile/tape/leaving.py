@@ -456,6 +456,7 @@ def leave(nas_root: Path, nwb_shares: dict[str, Path], *, now: datetime.datetime
     does not any more, and remove what was on it for a week, trying at most
     `limit`: each is read whole first. One refused is left alone for a day."""
     from wl_xsavefile.archive.scratch import Refused
+    from wl_xsavefile.running import at
 
     done, now = Pass(), now or now_utc()
     if not Record.read(prefix).cartridges:
@@ -483,6 +484,7 @@ def leave(nas_root: Path, nwb_shares: dict[str, Path], *, now: datetime.datetime
             _list(one, False, now, prefix)
             done.unlisted.append(f"{one.owner}: {', '.join(line.name for line in one.blocks)}")
     for row, one in ready[:limit]:
+        at("leaving the NAS", one.owner)
         try:
             freed = _remove(row, nas_root, nwb_shares, now, prefix)
         except Exception as error:  # noqa: BLE001 -- one session never stops the others

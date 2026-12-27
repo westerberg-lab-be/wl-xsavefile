@@ -47,7 +47,7 @@ from wl_xsavefile.archive.stage import (
     share_unreachable,
 )
 from wl_xsavefile.processes import Unknown, age_s
-from wl_xsavefile.running import PARTS, Sign, running
+from wl_xsavefile.running import PARTS, Sign, at, running
 from wl_xsavefile.schema import (
     DEFAULT_PREFIX,
     archive,
@@ -1200,6 +1200,7 @@ def _archive_stage(
     if keys and (reason := share_unreachable(nas_root)):
         return 0, [f"archive: {reason}; nothing archived"]
     for key in keys:
+        at("archive", key)
         session_dir = Path((ingest.Ingestion & key).fetch1("session_dir"))
         try:
             outcome = archive_session(
@@ -1470,8 +1471,7 @@ class _Made:
     def one_by_one(self, table, *where) -> None:
         """Fill a table that takes long, one key at a time, and say at which session it is."""
         for key in self.owed(table, *where):
-            subject, session_datetime = _session_of(key)
-            self._sign.doing(table.__name__, f"{subject} @ {session_datetime:%Y-%m-%d %H:%M}")
+            at(table.__name__, key)
             self.stage(table, key, refresh=False)
 
 
@@ -1659,6 +1659,7 @@ def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, shar
     auto_reclaimed, reclaim_errors = _auto_reclaim_stage(nas_root, enabled=auto_reclaim, prefix=prefix)
     errors.extend(reclaim_errors)
     # After scratch, because a session leaves the NAS only once that is free.
+    sign.doing("leaving the NAS")
     nas_left, leaving_errors = _leave_nas_stage(nas_root, [nwb_slow, nwb_fast], prefix=prefix)
     errors.extend(leaving_errors)
 

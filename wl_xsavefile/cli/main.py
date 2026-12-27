@@ -1126,7 +1126,7 @@ def main(argv: list[str] | None = None) -> int:
 
             behaviour_config = BehaviourConfig(root=args.behaviour_root, timeout_s=args.behaviour_timeout,
                                                slow=shares.get("slow"), fast=shares.get("fast"))
-        from wl_xsavefile.running import AlreadyRunning
+        from wl_xsavefile.running import AlreadyRunning, Lost
         from wl_xsavefile.schema.systems_enum import SchemaBehind
 
         # `run_once` asks first itself (`schema/systems_enum.py`); its refusal
@@ -1140,6 +1140,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (AlreadyRunning, SchemaBehind) as why:
             print(f"refusing to run: {why}")
+            return 1
+        except Lost as why:
+            print(f"stopped before its end: {why}")
             return 1
         print(f"populated: {report['populated']}")
         print(f"stale jobs reaped: {report['stale_jobs_reaped']}")
