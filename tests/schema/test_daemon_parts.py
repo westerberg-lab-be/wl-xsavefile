@@ -257,6 +257,48 @@ def test_a_job_whose_connection_is_still_there_is_not_put_back(sessions, job, mo
     assert daemon.put_back_abandoned([ephys.Signal]) == 1
 
 
+def test_a_living_process_keeps_its_job_whatever_the_databases_clock_shows(sessions, job, monkeypatch):
+    """Summer time begins while the job runs, or this connection has another time zone than the one that wrote."""
+    import datajoint as dj
+
+    from wl_xsavefile import daemon
+    from wl_xsavefile.schema import ephys
+
+    monkeypatch.setattr(daemon, "age_s", lambda _pid: 3000)
+    job(600, pid=4321)
+    try:
+        dj.conn().query("SET time_zone = '+13:00'")
+        assert daemon.put_back_abandoned([ephys.Signal]) == 0
+        monkeypatch.setattr(daemon, "age_s", lambda _pid: 100)
+        assert daemon.put_back_abandoned([ephys.Signal]) == 1
+    finally:
+        dj.conn().query("SET time_zone = 'SYSTEM'")
+
+
+def test_a_job_names_the_connection_that_there_is_now(sessions, prefix, monkeypatch):
+    """DataJoint keeps the number of the first, so after a break a living process would seem to have none."""
+    import datajoint as dj
+
+    from wl_xsavefile import daemon
+    from wl_xsavefile.ephys import making
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(sessions["first"], kind="lfp")
+    _unmade(row)
+    make, seen = making.make, []
+
+    def looked(*args, **kwargs):
+        now = dj.conn().query("SELECT CONNECTION_ID()").fetchone()[0]
+        seen.append((int((ephys.Signal.jobs & _where(row)).fetch1("connection_id")), now))
+        return make(*args, **kwargs)
+
+    monkeypatch.setattr(making, "make", looked)
+    monkeypatch.setattr(dj.conn(), "connection_id", 1)
+    assert daemon.run_once(prefix=prefix, only="signals")["errors"] == []
+    ((named, there),) = seen
+    assert named == there != 1
+
+
 def test_a_job_that_failed_by_itself_is_not_put_back(sessions, job):
     from wl_xsavefile import daemon
     from wl_xsavefile.schema import ephys

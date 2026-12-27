@@ -805,8 +805,10 @@ def put_back_abandoned(tables) -> int:
         for key in (job.errors & [{"error_message": message} for message in _STOPPED]).keys():
             _pend(job, key, "errors")
             count += 1
+        # Stored in the server's own time zone, which may have changed to summer time since.
         ours = (job.reserved & {"host": platform.node()}).proj(
-            "pid", "connection_id", age_s="TIMESTAMPDIFF(MICROSECOND, reserved_time, CURRENT_TIMESTAMP(3)) / 1000000")
+            "pid", "connection_id", age_s="TIMESTAMPDIFF(MICROSECOND, CONVERT_TZ(reserved_time, @@GLOBAL.time_zone,"
+                                          " '+00:00'), UTC_TIMESTAMP(3)) / 1000000")
         for key in ours.to_dicts():
             pid, connection, reserved_s = key.pop("pid"), key.pop("connection_id"), float(key.pop("age_s"))
             # A server that was started again since counts its connections from the beginning.
@@ -1424,6 +1426,9 @@ class _Made:
         # query per stage.
         told = self._tried_again.get(table().full_table_name, {})
         try:
+            # DataJoint writes this number into each job, and keeps the first one when it connects anew.
+            connection = dj.conn()
+            connection.connection_id = connection.query("SELECT CONNECTION_ID()").fetchone()[0]
             with _untold(told.values()):
                 result = table.populate(
                     *keys, *self._open(table), reserve_jobs=True, suppress_errors=True, **said
