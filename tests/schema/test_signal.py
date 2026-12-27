@@ -594,6 +594,29 @@ def test_a_signal_whose_session_is_being_freed_when_it_is_done_is_not_kept(one, 
     assert not ephys.Signal & _where(row) and len(_files(one)) == 1
 
 
+def test_a_signal_that_went_with_the_old_copy_of_its_session_is_not_kept(one, monkeypatch):
+    """Freed and restored between the computation and its row: the folder is there again, and the file is not."""
+    from wl_xsavefile import daemon
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="lfp")
+    _unmade(row)
+    insert = ephys.Signal.make_insert
+
+    def restored(self, key, problem, made, path, *args):
+        (ephys.signals_dir(_folder(one).parent) / path).unlink()
+        insert(self, key, problem, made, path, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ephys.Signal, "make_insert", restored)
+        with pytest.raises(FileNotFoundError) as raised:
+            ephys.Signal.populate(_where(row))
+    assert daemon._passes(f"{type(raised.value).__name__}: {raised.value}")
+    assert not ephys.Signal & _where(row)
+    ephys.Signal.populate(_where(row))
+    assert len(_files(one)) == 2
+
+
 def _relinked() -> tuple[int, list[str]]:
     """What a pass does of a corrected position."""
     from wl_xsavefile import daemon

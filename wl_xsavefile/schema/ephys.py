@@ -17,6 +17,7 @@ or on fetch -- measured at 31,488 float32 values becoming 488 bytes.
 from __future__ import annotations
 
 import datetime
+import errno
 import json
 import os
 import re
@@ -840,6 +841,9 @@ class Signal(dj.Computed):
             # Freed since it was read, its signals' rows and files are gone, and these would be left for good. Freed
             # from here on, its rows are deleted once this transaction has ended: that waits for these.
             with reading(session_dir):
+                if not (signals_dir(session_dir) / path).is_file():
+                    # Freed and restored since: the folder is there again, and the signal went with the old one.
+                    raise FileNotFoundError(errno.ENOENT, "the signal was removed before its row was stored", path)
                 self.insert1({**row, "stream": stream, "path": path, "digest": made.digest,
                               "n_bytes": made.n_bytes, "rate_hz": made.rate_hz, "n_samples": made.n_samples,
                               "scale_uv": made.scale_uv, "edge_ms": made.edge_ms, "early_ms": made.early_ms})
