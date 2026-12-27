@@ -521,3 +521,13 @@ read back as 240 uV, for four months. Every earlier test compared the file with 
 - **Cost:** one hash of the synthetic files, now taken at the old scale (2026-12-26).
 - **Rule:** what a generator plants in a unit is read back in that unit once, through the header, by a reader that is not
   the generator's.
+
+## Tests run side by side don't meet each other's rows
+
+With pytest-xdist, each worker has a database of its own. CI runs the suite in one process, with one database. Two tests that
+looked at every row there is passed in six workers and failed on CI: one met another file's session of a tier it didn't know,
+the other 42 failed jobs where a report shows 20.
+
+- **Cost:** a red `main` for five hours, and a second round of CI (2026-12-26).
+- **Rule:** before a merge that adds database tests, the suite runs once in one process: a draft pull request does it. A
+  test looks at its own rows, or holds whatever other files have left.

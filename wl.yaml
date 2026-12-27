@@ -499,7 +499,10 @@ learnings:
       ones in every probe, so that no test told a label on the wrong probe
       from a right one; and the synthetic LF file written at the AP band's scale for
       four months, so what a generator plants in a unit is read back in it
-      through the header, by another reader.
+      through the header, by another reader; and tests run side
+      by side, each worker with its own database, hiding that two of them met
+      other files' rows on CI, so the suite runs once in one process before a
+      merge that adds database tests.
 
 tools:
   - name: kiosk-lane-whole-lines
