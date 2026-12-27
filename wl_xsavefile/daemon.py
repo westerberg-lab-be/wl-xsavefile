@@ -1,11 +1,19 @@
 # wl_xsavefile/daemon.py
-"""The single job runner.
+"""The job runner, in two parts.
 
 Section 11.3: one job runner holds the machine, with priority expressed inside
 it. Two runners each concluding the machine is free is the failure refused for
 VRAM allocation, and here it is tractable because both contenders are on one
 host. The DataJoint populate daemon *is* that runner — the responder and the
 ingest watcher only insert rows.
+
+**The computations that read whole raw files for hours have a process of their
+own** (`run_once(only="signals")`), beside the one that does everything else
+(`only="rest"`), since a session that lands meanwhile would otherwise wait
+for them. Each part is held by one process at a time (`running.py`). They share
+no table that either fills, and what the one must not take from under the other
+is held between processes (`archive/in_use.py`). `docs/ops/daemon.md` says how
+both are run.
 
 Long stages use the three-part make so the expensive phase runs outside the
 transaction; see section 10's hazard table.
@@ -15,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import platform
 from pathlib import Path
 
 import datajoint as dj
@@ -36,6 +45,8 @@ from wl_xsavefile.archive.stage import (
     record_archive_outcome,
     share_unreachable,
 )
+from wl_xsavefile.processes import Unknown, age_s
+from wl_xsavefile.running import PARTS, Sign, running
 from wl_xsavefile.schema import (
     DEFAULT_PREFIX,
     archive,
@@ -43,6 +54,7 @@ from wl_xsavefile.schema import (
     consensus,
     core,
     coverage,
+    daemon_run,
     detect,
     ephys,
     events,
@@ -388,6 +400,7 @@ _PROJECT_SCHEMA_MODULES: tuple[tuple[str, object], ...] = (
     ("consensus", consensus),
     ("core", core),
     ("coverage", coverage),
+    ("daemon_run", daemon_run),
     ("detect", detect),
     ("ephys", ephys),
     ("events", events),
@@ -658,9 +671,12 @@ def _stale_reserved_keys(job, older_than_s: int) -> list[dict]:
 
 
 def reap_stale_jobs(
-    prefix: str = DEFAULT_PREFIX, older_than_s: int = _DEFAULT_STALE_THRESHOLD_S
+    prefix: str = DEFAULT_PREFIX, older_than_s: int = _DEFAULT_STALE_THRESHOLD_S, tables=None
 ) -> int:
-    """Clear job reservations left behind by a crashed populate.
+    """Clear job reservations left behind by a crashed populate, in `tables` or in every one.
+
+    *Since 2026-12-27 a part of the daemon does this for its own tables alone, and `put_back_abandoned` sees to a
+    process of this computer that is gone at once, so this is left with those of another computer and those in doubt.*
 
     A crashed populate leaves its key marked reserved in a table's `~~` job
     queue, and the key is skipped forever after — silently, which is what
@@ -734,7 +750,7 @@ def reap_stale_jobs(
     default_priority = dj.config.jobs.default_priority
 
     freed = 0
-    for job in _activated_job_tables():
+    for job in _activated_job_tables() if tables is None else _jobs_of(tables):
         keys = _stale_reserved_keys(job, older_than_s)
         for key in keys:
             (job & key).delete_quick()
@@ -743,10 +759,85 @@ def reap_stale_jobs(
     return freed
 
 
+#: The tables of the part `signals`, in the order in which a session's are made. Each reads whole raw files.
+_SIGNALS = (ephys.ProbeClock, ephys.Preprocessing, ephys.Signal)
+
+
+def _tables_of(only: str | None) -> list:
+    """The tables that a part fills by jobs, or that both do."""
+    every = [*_first_tables(), *_computed_tables()]
+    return [table for table in every if only is None or (table in _SIGNALS) == (only == "signals")]
+
+
+def _jobs_of(tables) -> list:
+    """The job tables of `tables`, those that have one yet."""
+    names = {table().full_table_name for table in tables}
+    return [job for job in _activated_job_tables() if job.target.full_table_name in names]
+
+
+def _pend(job, key: dict, status: str) -> None:
+    """Let `key` be run again, unless its job is in `status` no more: another pass may have it by now."""
+    if (getattr(job, status) & key).delete_quick(get_count=True):
+        job.insert1({**key, "status": "pending", "priority": dj.config.jobs.default_priority}, skip_duplicates=True)
+
+
+#: How far the age of a process and that of a reservation may be out against each other. `ps` gives whole seconds.
+_AGE_MARGIN_S = 2
+#: What DataJoint stores of a job whose process was told to stop: by `systemctl stop`, or by Ctrl-C.
+_STOPPED = ("SystemExit: SIGTERM received", "KeyboardInterrupt")
+
+
+def put_back_abandoned(tables) -> int:
+    """Let the jobs of `tables` run again that a process of this computer had begun and that nobody is at any more.
+    Returns how many.
+
+    **Killed**, by HDF5, by the system for want of memory or by a restart, a process leaves its job `reserved`, and the
+    reaper waits a day before it takes that for abandoned. Here it is asked whether the process is gone. Its number may
+    have gone to another since, so one that is younger than the reservation is another. Where that cannot be told, or
+    the reservation's database connection is still there, the job is left alone, and so is every job of another
+    computer.
+
+    **Told to stop**, it leaves its job as failed, which it did not."""
+    connections, up_s = _connections()
+    count = 0
+    for job in _jobs_of(tables):
+        for key in (job.errors & [{"error_message": message} for message in _STOPPED]).keys():
+            _pend(job, key, "errors")
+            count += 1
+        ours = (job.reserved & {"host": platform.node()}).proj(
+            "pid", "connection_id", age_s="TIMESTAMPDIFF(MICROSECOND, reserved_time, CURRENT_TIMESTAMP(3)) / 1000000")
+        for key in ours.to_dicts():
+            pid, connection, reserved_s = key.pop("pid"), key.pop("connection_id"), float(key.pop("age_s"))
+            # A server that was started again since counts its connections from the beginning.
+            if (connection in connections and reserved_s < up_s) or not _gone(pid, reserved_s):
+                continue
+            _pend(job, key, "reserved")
+            count += 1
+    return count
+
+
+def _gone(pid: int, reserved_s: float) -> bool:
+    """Whether the process that reserved a job as `pid`, `reserved_s` seconds ago, is no more."""
+    try:
+        age = age_s(pid)
+    except Unknown:
+        return False
+    return age is None or age + _AGE_MARGIN_S < reserved_s
+
+
+def _connections() -> tuple[set[int], int]:
+    """The numbers of this user's connections to the database, but for this one, and for how many seconds the server
+    has run."""
+    connection = dj.conn()
+    numbers = {row[0] for row in connection.query(
+        "SELECT id FROM information_schema.processlist WHERE id != CONNECTION_ID()").fetchall()}
+    return numbers, int(connection.query("SHOW GLOBAL STATUS LIKE 'Uptime'").fetchone()[1])
+
+
 #: The tables whose jobs are tried again after a fault of the machine. They read whole raw files, over a share that can
 #: drop out, and nothing they would write is lost by another try. In every other table a job that failed waits for a
 #: person, as it always has.
-_TRIED_AGAIN = (ephys.ProbeClock, ephys.Preprocessing, ephys.Signal)
+_TRIED_AGAIN = _SIGNALS
 _TRY_AGAIN_AFTER_S = 60 * 60
 #: OSError and those of its kind that Python itself raises, and a session that was being freed just then, by the name
 #: DataJoint stores in front of the message.
@@ -775,20 +866,14 @@ def retry_passing_faults(older_than_s: int = _TRY_AGAIN_AFTER_S) -> dict[str, di
     report names the job for as long as it stands (`standing_errors`). A disk that fails half way through a file costs
     the reading up to there, each hour."""
     tried = {}
-    names = {table().full_table_name for table in _TRIED_AGAIN}
-    for job in _activated_job_tables():
-        if job.target.full_table_name not in names:
-            continue
+    for job in _jobs_of(_TRIED_AGAIN):
         interval = job.adapter.interval_expr(max(int(older_than_s), 0), "second")
         # What was refused because its source had changed is asked for again at once: nothing is out of order.
         old = (job.errors & [f"completed_time <= CURRENT_TIMESTAMP(3) - {interval}", {"error_message": _CHANGED_FETCH}]
                ).proj("error_message").to_dicts()
         faults = [(row, message) for row in old if _passes(message := row.pop("error_message"))]
         for key, _message in faults:
-            # In `error` still: another pass may have it by now.
-            (job.errors & key).delete_quick()
-            job.insert1({**key, "status": "pending", "priority": dj.config.jobs.default_priority},
-                        skip_duplicates=True)
+            _pend(job, key, "errors")
         tried[job.target.full_table_name] = {_job_key(key): message for key, message in faults}
     return tried
 
@@ -1192,8 +1277,13 @@ def run_once(
     auto_reclaim: bool = False,
     behaviour=None,
     auto_analyse: bool = False,
+    only: str | None = None,
 ) -> dict:
     """One pass of the runner. Returns what it did, for the daily report.
+
+    **`only` is the part to run**: `signals`, the tables of `_SIGNALS`, or `rest`, everything else; without it both, one
+    after the other. `signals` takes no other argument but `prefix`. Raises `running.AlreadyRunning` at once where
+    another process is at that part, and a pass of both is at each.
 
     `populated` counts KEYS computed, not tables attempted, and `errors`
     carries the per-key failures `suppress_errors=True` collects rather than
@@ -1252,21 +1342,135 @@ def run_once(
     whole-branch review, cheap correction -- so the citation moved to the
     function that still does.)
     """
-    # FIRST: a database whose enums lack a value this code writes would take
-    # rows until the first such insert failed mid-stage. See
-    # `schema/systems_enum.py`.
-    systems_enum.require_widened(prefix)
-    activate_all(prefix=prefix)
-    # SECOND, and before the `_computed_tables()` loop below: two of its
-    # stages have a `key_source` that names no candidate at all until these
-    # rows exist. See `register_default_paramsets` for what was silently
-    # inert until this line was here, and for why it is not folded into
-    # `activate_all`.
-    register_default_paramsets()
+    if only not in (None, *PARTS):
+        raise ValueError(f"the daemon has no part {only!r}: it is one of {', '.join(PARTS)}")
 
-    reaped = reap_stale_jobs(prefix=prefix)
-    tried_again = retry_passing_faults()
-    populated, errors = 0, []
+    def prepare() -> None:
+        # FIRST: a database whose enums lack a value this code writes would take
+        # rows until the first such insert failed mid-stage. See
+        # `schema/systems_enum.py`.
+        systems_enum.require_widened(prefix)
+        activate_all(prefix=prefix)
+        # SECOND, and before the `_computed_tables()` loop below: two of its
+        # stages have a `key_source` that names no candidate at all until these
+        # rows exist. See `register_default_paramsets` for what was silently
+        # inert until this line was here, and for why it is not folded into
+        # `activate_all`.
+        register_default_paramsets()
+
+    with running(PARTS if only is None else (only,), prefix, prepare) as sign:
+        if only == "signals":
+            return _signals_pass(sign, prefix)
+        return _pass(sign, prefix, nas_root, host, share, nwb_root, nwb_slow, nwb_fast, auto_reclaim, behaviour,
+                     auto_analyse, only)
+
+
+def _signals_pass(sign: Sign, prefix: str) -> dict:
+    """The tables of `_SIGNALS` alone, one session after the other, the one that landed first first. What a session
+    needs of the other part, its segments and its probes' places, is there or is waited for by the tables themselves
+    (`key_source`), so a session that is not ready yet is left to a later pass."""
+    from wl_xsavefile.archive.scratch import currently_freed
+
+    made = _Made(prefix, sign, "signals")
+    freed_skipped = len(currently_freed(prefix=prefix))
+    landed = _landed()
+    sessions = {_session_of(key) for table in _SIGNALS for key in made.owed(table)}
+    for session in sorted(sessions, key=lambda one: (landed[one], one)):
+        for table in _SIGNALS:
+            made.one_by_one(table, dict(zip(pipeline.Session.primary_key, session, strict=True)))
+    return {**dict.fromkeys(("archived", "nwb", "nwb_published", "nwb_moved", "nwb_corrected", "auto_reclaimed",
+                             "nas_left", "behaviour", "behaviour_queued")),
+            "populated": made.populated, "errors": made.errors, "stale_jobs_reaped": made.reaped,
+            "jobs_put_back": made.put_back, "freed_skipped": freed_skipped}
+
+
+def _landed() -> dict[tuple, object]:
+    """When each session landed."""
+    rows = ingest.Ingestion.proj("ingested_at").to_dicts()
+    return {_session_of(row): row["ingested_at"] for row in rows}
+
+
+def _session_of(key: dict) -> tuple:
+    return tuple(key[name] for name in pipeline.Session.primary_key)
+
+
+#: What is made first in a session. A probe's clock has no kind, and comes before either.
+_KINDS = ("preprocessing_lf", "preprocessing_ap", "lfp", "mua")
+
+
+class _Made:
+    """What a pass has made in computed tables, and what went wrong."""
+
+    def __init__(self, prefix: str, sign: Sign, only: str | None):
+        self._prefix, self._sign = prefix, sign
+        self.populated, self.errors = 0, []
+        tables = _tables_of(only)
+        self.put_back = put_back_abandoned(tables)
+        self.reaped = reap_stale_jobs(prefix=prefix, tables=tables)
+        self._tried_again = {} if only == "rest" else retry_passing_faults()
+
+    def stage(self, table, *keys, **said) -> None:
+        """Fill `table`, or only `keys` of it."""
+        # Re-read before every stage, not once per pass: a pass can run for
+        # hours, and a `wlxsf reclaim` committing part-way through must be
+        # seen by the next stage rather than the next pass. It is one small
+        # query per stage.
+        told = self._tried_again.get(table().full_table_name, {})
+        try:
+            with _untold(told.values()):
+                result = table.populate(
+                    *keys, *self._open(table), reserve_jobs=True, suppress_errors=True, **said
+                )
+            self.populated += int(result["success_count"])
+            # error_list entries are (key, error) -- datajoint/autopopulate.py.
+            # The job table cuts a long error, so its beginning is compared.
+            self.errors.extend(f"{table.__name__} {key}: {err}" for key, err in result["error_list"]
+                               if told.get(_job_key(key), "")[:2000] != err[:2000])
+        except Exception as exc:  # a failing stage must not stop the others
+            self.errors.append(f"{table.__name__}: {exc}")
+
+    def _open(self, table) -> tuple:
+        """The restrictions to the sessions that `table` may read now."""
+        from wl_xsavefile.archive.scratch import currently_freed
+
+        return (*_not_freed(table, currently_freed(prefix=self._prefix)), *_clocked(table))
+
+    def owed(self, table, *where) -> list[dict]:
+        """The keys of `table` under `where` that a job waits for, in the order they are to be made: the session that
+        landed first first, and in it LFP before MUA."""
+        try:
+            open_now = (*where, *self._open(table))
+            table.jobs.refresh(*open_now, delay=-1)
+            wanted = table.key_source - table.proj()
+            for restriction in open_now:
+                wanted = wanted & restriction
+            # The job table's key has another lineage than the table's, as in DataJoint's own `populate`.
+            keys = table.jobs.pending.restrict(wanted.proj(), semantic_check=False).keys()
+            landed = _landed()
+        except Exception as exc:  # a failing stage must not stop the others
+            self.errors.append(f"{table.__name__}: {exc}")
+            return []
+
+        def order(key: dict) -> tuple:
+            kind = key.get("signal_type") or key.get("paramset_type")
+            session = _session_of(key)
+            return (landed[session], session, _KINDS.index(kind) if kind else 0, *map(str, _job_key(key)))
+
+        return sorted(keys, key=order)
+
+    def one_by_one(self, table, *where) -> None:
+        """Fill a table that takes long, one key at a time, and say at which session it is."""
+        for key in self.owed(table, *where):
+            subject, session_datetime = _session_of(key)
+            self._sign.doing(table.__name__, f"{subject} @ {session_datetime:%Y-%m-%d %H:%M}")
+            self.stage(table, key, refresh=False)
+
+
+def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, share: str | None, nwb_root: Path | None,
+          nwb_slow, nwb_fast, auto_reclaim: bool, behaviour, auto_analyse: bool, only: str | None) -> dict:
+    """`run_once` without the part `signals`, or, with no `only`, with it."""
+    made = _Made(prefix, sign, only)
+    populated, errors = 0, made.errors
 
     # Sessions whose scratch copy is freed are skipped, every stage, until
     # they are rehydrated -- the requester's decision of 2026-09-26. Without
@@ -1282,6 +1486,7 @@ def run_once(
     freed_skipped = len(freed)
 
     for table in _first_tables():
+        sign.doing(table.__name__)
         try:
             restrictions = _not_freed(table, freed)
             # Counted by the rows this pass inserted, not by `success_count`:
@@ -1300,32 +1505,16 @@ def run_once(
         except Exception as exc:  # a failing stage must not stop the others
             errors.append(f"{table.__name__}: {exc}")
 
+    sign.doing("events")
     built, event_errors = _populate_event_stage(freed)
     populated += built
     errors.extend(event_errors)
 
     def stage(table) -> None:
-        nonlocal populated
-        # Re-read before every stage, not once per pass: a pass can run for
-        # hours, and a `wlxsf reclaim` committing part-way through must be
-        # seen by the next stage rather than the next pass. It is one small
-        # query per stage.
-        freed = currently_freed(prefix=prefix)
-        told = tried_again.get(table().full_table_name, {})
-        try:
-            with _untold(told.values()):
-                result = table.populate(
-                    *_not_freed(table, freed), *_clocked(table), reserve_jobs=True, suppress_errors=True
-                )
-            populated += int(result["success_count"])
-            # error_list entries are (key, error) -- datajoint/autopopulate.py.
-            # The job table cuts a long error, so its beginning is compared.
-            errors.extend(f"{table.__name__} {key}: {err}" for key, err in result["error_list"]
-                          if told.get(_job_key(key), "")[:2000] != err[:2000])
-        except Exception as exc:  # a failing stage must not stop the others
-            errors.append(f"{table.__name__}: {exc}")
+        sign.doing(table.__name__)
+        (made.one_by_one if table in _SIGNALS else made.stage)(table)
 
-    tables = _computed_tables()
+    tables = [table for table in _computed_tables() if table in _tables_of(only)]
     for table in tables:
         if table not in _AFTER_THE_LINKS:
             stage(table)
@@ -1333,6 +1522,7 @@ def run_once(
     # After the loop, whose census and `ClockReference` it reads, and before
     # the link stage, the listing and the NWB stages, which read its montages
     # (plan decision D8).
+    sign.doing("links")
     derived, montage_errors = _montage_stage()
     populated += derived
     errors.extend(montage_errors)
@@ -1354,6 +1544,7 @@ def run_once(
     from wl_xsavefile.listing.stage import run_stage as run_listing_stage
     from wl_xsavefile.nwb import lock
 
+    sign.doing("listing")
     try:
         with lock.exclusive(prefix, "listing"):
             listed, listing_errors = run_listing_stage()
@@ -1373,6 +1564,7 @@ def run_once(
     nwb_published: int | None = None
     nwb_moved: int | None = None
     nwb_corrected: int | None = None
+    sign.doing("NWB files")
     try:
         with exclusive(prefix) if nwb_root is not None or nwb_slow is not None else contextlib.nullcontext():
             # The NWB builder (design spec `2026-09-28-nwb-builder-design.md` section
@@ -1445,6 +1637,7 @@ def run_once(
         errors.append(f"NwbPlacement: {busy}")
 
     archived: int | None
+    sign.doing("archive")
     if nas_root is None or host is None or share is None:
         archived = None
     else:
@@ -1455,6 +1648,7 @@ def run_once(
         _leftovers_made, leftovers_errors = _kiosk_leftovers_stage(nas_root, host, share, prefix=prefix)
         errors.extend(leftovers_errors)
 
+    sign.doing("freeing")
     auto_reclaimed, reclaim_errors = _auto_reclaim_stage(nas_root, enabled=auto_reclaim, prefix=prefix)
     errors.extend(reclaim_errors)
     # After scratch, because a session leaves the NAS only once that is free.
@@ -1472,6 +1666,7 @@ def run_once(
     behaviour_written: int | None = None
     behaviour_queued: int | None = None
     if behaviour is not None:
+        sign.doing("behaviour")
         from wl_xsavefile.behaviour import stage as behaviour_stage
 
         if auto_analyse:
@@ -1489,9 +1684,11 @@ def run_once(
             errors.append(f"Behaviour: the stage failed: {exc}")
 
     return {
-        "populated": populated,
+        "populated": populated + made.populated,
         "errors": errors,
-        "stale_jobs_reaped": reaped,
+        "stale_jobs_reaped": made.reaped,
+        # Jobs of processes that were killed or stopped, to be run again.
+        "jobs_put_back": made.put_back,
         "archived": archived,
         "nwb": nwb_built,
         "nwb_published": nwb_published,
