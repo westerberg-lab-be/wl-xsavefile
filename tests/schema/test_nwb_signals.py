@@ -3,7 +3,9 @@ sections 5 and 9), from landed sessions through the daemon."""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import datetime
 
 import numpy as np
 import pytest
@@ -174,12 +176,12 @@ def test_a_signal_that_could_not_be_made_says_why_and_the_other_is_there(session
 
 def _found(activation, probe, extent=None):
     """`gather._signals` for one probe, over the file's runs or `extent`."""
-    from wl_xsavefile.nwb.gather import _run_set, _signals
+    from wl_xsavefile.nwb.gather import _run_set, _signals, _stored_montages
     from wl_xsavefile.nwb.trim import BlockSet
 
     session = {name: activation[name] for name in ("subject", "session_datetime")}
     runs = _run_set(activation, session)
-    return _signals(session, [probe], runs, extent or BlockSet.of(runs), {})
+    return _signals(session, [probe], runs, extent or BlockSet.of(runs), {}, _stored_montages(session))
 
 
 def test_runs_in_which_the_probe_recorded_nothing(two):
@@ -206,7 +208,7 @@ def test_an_intan_that_stimulated(dj_conn, prefix, tmp_path_factory):
     """Placed by hand: no stage can place an Intan's probe yet."""
     from tests.schema.test_preprocessing import _place_by_hand, _stimulated
     from wl_xsavefile import daemon
-    from wl_xsavefile.nwb.gather import _signals
+    from wl_xsavefile.nwb.gather import _signals, _stored_montages
     from wl_xsavefile.nwb.trim import BlockSet
     from wl_xsavefile.schema import ephys, pipeline
 
@@ -218,7 +220,7 @@ def test_an_intan_that_stimulated(dj_conn, prefix, tmp_path_factory):
         passed(daemon, prefix, key)
         serial = (ephys.ProbeInsertion & key).fetch1("probe_serial")
         parts = _signals(key, [{"serial": serial, "insertion_number": 200, "electrodes": []}],
-                         [{"start_s": 1.0, "end_s": 5.0}], BlockSet(((1.0, 5.0),)), {})
+                         [{"start_s": 1.0, "end_s": 5.0}], BlockSet(((1.0, 5.0),)), {}, _stored_montages(key))
         assert [(part.state, "stimulated" in part.reason) for part in parts] == [("stimulated", True)] * 2
     finally:
         (pipeline.Session & key).delete(prompt=False)
@@ -262,11 +264,216 @@ def test_words_that_name_a_person_or_a_folder_do_not_reach_the_file(sessions):
     try:
         runs = gather._run_set(activation, session)
         part = gather._signals(session, [{"serial": serials[1], "insertion_number": 2, "electrodes": []}], runs,
-                               gather.BlockSet.of(runs), {"Ann Other": "experimenter"})[0]
+                               gather.BlockSet.of(runs), {"Ann Other": "experimenter"},
+                               gather._stored_montages(session))[0]
         assert "experimenter's run.lf.bin is cut" in part.reason
         assert "Ann" not in part.reason and "scratch" not in part.reason
     finally:
         ephys.Signal.update1({**row, "problem": said})
+
+
+# -- where the probe was ----------------------------------------------------------------------------------------------
+
+RUN_1, RUN_2 = (0.001, 9.001), (9.002, 15.001)
+
+
+def _at(key, seconds: float):
+    """Session second `seconds` by the wall clock, which stands for its own second alone."""
+    from wl_xsavefile.schema import timebase
+
+    at = (timebase.ClockReference & key).fetch1("reference_time") + datetime.timedelta(seconds=seconds)
+    return at if at.second or at.microsecond else at + datetime.timedelta(milliseconds=1)
+
+
+@pytest.fixture(scope="module")
+def moving(dj_conn, prefix, tmp_path_factory):
+    """Two probes, SpikeGLX restarted in run 2, and no place yet: `(key, serials)` of three sessions. t = 0 is taken as
+    exact, since a minute to either side is more than these runs last."""
+    from wl_xsavefile import daemon
+    from wl_xsavefile.montage import derive
+    from wl_xsavefile.schema import pipeline
+
+    daemon.activate_all(prefix=prefix)
+    patch = pytest.MonkeyPatch()
+    patch.setattr(derive, "widen_for", lambda _source: 0.0)
+    made = [landed(tmp_path_factory, [FIRST, SECOND], spikeglx_restart=RESTART) for _ in range(3)]
+    passed(daemon, prefix, made[0][0])
+    yield made
+    patch.undo()
+    for key, _serials in made:
+        (pipeline.Session & key).delete(prompt=False)
+
+
+def _positioned(prefix, key, positions, **update) -> None:
+    from wl_xsavefile import daemon
+
+    put(key, [{"serial": serial, "insertion_number": number, "inserted_at": before_t0(key), **about}
+              for serial, number, about in positions], prefix=prefix, **update)
+    passed(daemon, prefix, key)
+
+
+def _file(prefix, key, name, **update) -> tuple[dict, dict]:
+    """The file's parts by insertion and kind, and the times of each."""
+    from wl_xsavefile import daemon
+    from wl_xsavefile.ephys.signal_file import open_signal
+    from wl_xsavefile.nwb.gather import gather
+
+    data = gather(_canonical(daemon, prefix, key, f"{key['subject']}-{name}", [], **update))
+    numbers = {probe["serial"]: probe["insertion_number"] for probe in data.probes}
+    parts, times = {}, {}
+    for part in data.signals:
+        where = numbers[part.probe], part.kind
+        parts[where], times[where] = part, []
+        for piece in part.pieces:
+            with open_signal(piece.path) as signal:
+                times[where] += signal.times(piece.part).tolist()
+    return parts, times
+
+
+def _within(times, run) -> None:
+    assert run[0] <= times[0] < run[0] + 0.01 and run[1] - 0.01 < times[-1] < run[1]
+
+
+def test_a_signal_ends_when_its_probe_is_withdrawn_and_starts_when_it_is_put_in(moving, prefix):
+    """SpikeGLX records both probes throughout, in two files, and the second of them has nothing of the first probe's
+    insertion."""
+    key, serials = moving[0]
+    now = before_t0(key, 0)
+    _positioned(prefix, key, [(serials[0], 1, {"ended_at": now, "end_kind": "withdrawn", "ended_after_run": 1}),
+                              (serials[1], 2, {"inserted_at": now, "inserted_after_run": 1})])
+    parts, times = _file(prefix, key, "withdrawn")
+    for kind in ("lfp", "mua"):
+        first, second = parts[1, kind], parts[2, kind]
+        assert [(part.state, part.reason) for part in (first, second)] == [("present", "")] * 2
+        _within(times[1, kind], RUN_1)
+        _within(times[2, kind], RUN_2)
+        assert first.gaps == ((*map(pytest.approx, RUN_2), "not_inserted"),) and len(first.pieces) == 1
+        assert second.gaps[0] == (*map(pytest.approx, RUN_1), "not_inserted")
+        assert [gap[2] for gap in second.gaps[1:]][:1] == ["between_segments"]
+
+
+def test_each_insertion_of_one_probe_has_the_signal_of_its_own_time(moving, prefix):
+    key, serials = moving[1]
+    now = before_t0(key, 0)
+    _positioned(prefix, key, [(serials[0], 1, {"ended_at": now, "end_kind": "moved", "ended_after_run": 1}),
+                              (serials[0], 2, {"inserted_at": now, "inserted_after_run": 1}), (serials[1], 3, {})])
+    for montage_id, run in ((1, RUN_1), (2, RUN_2)):
+        parts, times = _file(prefix, key, f"m{montage_id}", montage_id=montage_id)
+        assert {number for number, _kind in parts} == {montage_id, 3}
+        for kind in ("lfp", "mua"):
+            _within(times[montage_id, kind], run)
+            assert "not_inserted" not in {gap[2] for gap in parts[montage_id, kind].gaps}
+
+
+def test_a_run_during_which_the_probe_moved_is_nobodys_until_the_time_is_corrected(moving, prefix):
+    from wl_xsavefile.schema import core
+
+    key, serials = moving[2]
+    at = _at(key, 12.5)
+    _positioned(prefix, key, [(serials[0], 1, {"ended_at": at, "end_kind": "moved"}),
+                              (serials[0], 2, {"inserted_at": at}), (serials[1], 3, {})])
+    assert (core.MontageDerivation.Flag & key).to_arrays("code").tolist() == ["position_edge_inside_run"] * 2
+    parts, times = _file(prefix, key, "inside")
+    for kind in ("lfp", "mua"):
+        part = parts[1, kind]
+        assert (part.state, part.reason) == ("present", "")
+        _within(times[1, kind], RUN_1)
+        assert part.gaps == ((*map(pytest.approx, RUN_2), "position_uncertain"),)
+        assert times[3, kind][-1] > 14.9
+    # A file of that run alone has nothing of the probe, and says what brings it back.
+    alone, _times_ = _file(prefix, key, "alone", run_numbers=[2])
+    assert {alone[1, kind].state for kind in ("lfp", "mua")} == {"no_samples"}
+    assert "during run 2" in alone[1, "lfp"].reason and "is corrected" in alone[1, "lfp"].reason
+    # And so it does: it was withdrawn after run 2.
+    _positioned(prefix, key, [(serials[0], 1, {"ended_at": _at(key, 16.0), "end_kind": "withdrawn"}), (serials[1], 3, {})],
+                seq=2, reopen="the time was wrong")
+    (montage_id,) = (core.Montage - core.RetiredMontage.proj() & key).to_arrays("montage_id")
+    parts, times = _file(prefix, key, "corrected", montage_id=int(montage_id))
+    for kind in ("lfp", "mua"):
+        assert parts[1, kind].state == "present" and times[1, kind][-1] > 14.9
+        assert not {gap[2] for gap in parts[1, kind].gaps} & {"not_inserted", "position_uncertain"}
+
+
+def test_a_probe_put_in_during_the_only_run_says_so(two):
+    """No run is its insertion's, so the file knows of no insertion."""
+    from wl_xsavefile.nwb import gather
+
+    activation, serials, _parts_ = two
+    session = {name: activation[name] for name in ("subject", "session_datetime")}
+    stored = dataclasses.replace(gather._stored_montages(session), placed=(), flags=(
+        {"code": "position_edge_inside_run", "serial": serials[0], "insertion_number": 1, "run_number": 1},))
+    runs = gather._run_set(activation, session)
+    for serial, words in ((serials[0], "during run 1"), (serials[1], "no insertion of this probe")):
+        parts = gather._signals(session, [{"serial": serial, "insertion_number": None, "electrodes": []}], runs,
+                                gather.BlockSet.of(runs), {}, stored)
+        assert [(part.state, words in part.reason) for part in parts] == [("not_placed", True)] * 2
+
+
+def test_the_words_on_a_clock_name_no_person_and_no_folder(two, monkeypatch):
+    """They are the raw file's own faults, as the words on a signal that failed are."""
+    from wl_xsavefile.nwb import gather, signals
+
+    activation, serials, _parts_ = two
+    session = {name: activation[name] for name in ("subject", "session_datetime")}
+    runs, made = gather._run_set(activation, session), signals.join
+
+    def join(*args, **kwargs):
+        return dataclasses.replace(made(*args, **kwargs), clock_reason="Ann Other's /scratch/x/run.nidq.bin is cut")
+
+    monkeypatch.setattr(gather, "join", join)
+    (part, _mua) = gather._signals(session, [{"serial": serials[1], "insertion_number": 1, "electrodes": []}], runs,
+                                   gather.BlockSet.of(runs), {"Ann Other": "experimenter"}, gather._stored_montages(session))
+    assert part.clock_reason == "experimenter's run.nidq.bin is cut"
+
+
+# -- a signal file that is not what was written ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("harm", ["damaged", "gone"])
+def test_the_daily_report_names_a_damaged_signal_and_what_it_says_to_do_cures_it(
+        dj_conn, prefix, tmp_path_factory, tmp_path, harm):
+    from wl_xsavefile import daemon
+    from wl_xsavefile.cli.report import build_report
+    from wl_xsavefile.nwb.build import run_stage
+    from wl_xsavefile.schema import ephys, nwb, pipeline
+
+    daemon.activate_all(prefix=prefix)
+    key, serials = landed(tmp_path_factory, [FIRST])
+    try:
+        passed(daemon, prefix, key)
+        _place(key, serials, prefix)
+        passed(daemon, prefix, key)
+
+        def lines():
+            (section,) = [part for part in build_report(tmp_path, prefix=prefix).split("\n## ")
+                          if part.startswith("Signals whose file is damaged or gone")]
+            return [line for line in section.splitlines() if f"`{key['subject']}`" in line]
+
+        (row,) = (ephys.Signal & key & {"kind": "mua"}).to_dicts()
+        path = ephys.signal_path(row)
+        whole = path.read_bytes()
+        path.unlink()
+        if harm == "damaged":
+            path.write_bytes(whole[:-1] + bytes([whole[-1] ^ 1]))
+        # Nobody has asked for a file yet, so nobody is held up.
+        assert lines() == []
+        activation = _canonical(daemon, prefix, key, f"{key['subject']}-{harm}", [])
+        _n, errors = run_stage(tmp_path / "nwb")
+        assert [error for error in errors if key["subject"] in error] and not nwb.NwbFile & activation
+        (line,) = lines()
+        assert "MUA" in line and "insertion 1" in line and row["segment_id"] in line
+        assert ("is gone" if harm == "gone" else "digest differs") in line
+        # Exactly what the line says to do.
+        gaps = len(ephys.Signal.Gap & key & {"signal_type": "lfp"})
+        ephys.forget_signals(ast.literal_eval(line.split("`ephys.forget_signals(")[1].split(")`")[0]))
+        assert (ephys.Signal & key).to_arrays("kind").tolist() == ["lfp"]
+        assert len(ephys.Signal.Gap & key & {"signal_type": "lfp"}) == gaps
+        passed(daemon, prefix, key)
+        assert path.read_bytes() == whole
+        run_stage(tmp_path / "nwb")
+        assert (nwb.NwbFile & activation).fetch1("status") == "written" and lines() == []
+    finally:
+        (pipeline.Session & key).delete(prompt=False)
 
 
 # -- the built file ---------------------------------------------------------------------------------------------------

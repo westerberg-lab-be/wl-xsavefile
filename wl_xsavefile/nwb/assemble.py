@@ -17,7 +17,7 @@ from wl_xsavefile.nwb.rig_record import add_rig_record, add_rig_tables
 from wl_xsavefile.nwb.session import new_file
 from wl_xsavefile.nwb.signals import add_signals
 from wl_xsavefile.nwb.timebase import add_timebase
-from wl_xsavefile.nwb.write import partial_of, write_atomically
+from wl_xsavefile.nwb.write import whole, write
 
 if TYPE_CHECKING:
     from wl_xsavefile.nwb.gather import Gathered
@@ -53,13 +53,11 @@ def assembled(data: Gathered) -> NWBFile:
 
 
 def _write(data: Gathered, path: Path) -> None:
-    write_atomically(assembled(data), path)
+    write(assembled(data), path)
 
 
 def write_file(data: Gathered, path: Path) -> None:
     """Write the file in a process of its own, which HDF5 may end (`archive/room.py`): then this raises, and nothing of
     the file is left."""
-    try:
-        apart(_write, data, path)
-    finally:
-        partial_of(path).unlink(missing_ok=True)
+    with whole(path) as partial:
+        apart(_write, data, partial)

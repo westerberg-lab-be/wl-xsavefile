@@ -11,7 +11,9 @@ from wl_xsavefile.nwb.assemble import write_file
 from wl_xsavefile.nwb.checksums import dataset_checksums
 from wl_xsavefile.nwb.describe import describe
 from wl_xsavefile.nwb.gather import Refused, gather, readiness
+from wl_xsavefile.nwb.signals import KINDS
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
+from wl_xsavefile.nwb.write import clear_partials
 
 
 @dataclasses.dataclass
@@ -232,6 +234,32 @@ def discard_tier_d(session_key: dict) -> int:
     return len(keys)
 
 
+def damaged_signals() -> list[tuple[dict, str]]:
+    """Each LFP and MUA whose file is not the one that was written, or is gone, while a data file that needs it is still to
+    be built, and what is wrong with it: `ephys.Signal`'s row. Every pass fails there until the signal is made again.
+
+    Each such signal file is read whole. After a pass, a file is only still to be built if something is wrong with it, so
+    they are few."""
+    from wl_xsavefile.ephys.signal_file import Damaged
+    from wl_xsavefile.schema import ephys, request
+    from wl_xsavefile.schema import nwb as nwb_schema
+
+    sessions = {(key["subject"], key["session_datetime"]) for key in (request.Activation - nwb_schema.NwbFile.proj()).keys()
+                if not request.is_superseded(key) and request.retired_by(key) is None and readiness(key) is None}
+    out = []
+    for subject, session_datetime in sorted(sessions):
+        for config in (ephys.SegmentConfig & {"subject": subject, "session_datetime": session_datetime}).keys(
+                order_by=("insertion_number", "segment_id")):
+            for kind in KINDS:
+                held = ephys.held_signal(config, kind)
+                for row in (ephys.Signal & held & "problem = ''").to_dicts() if held else ():
+                    try:
+                        ephys.open_signal(row).close()
+                    except (OSError, Damaged) as fault:
+                        out.append((row, "its file is gone" if isinstance(fault, FileNotFoundError) else str(fault)))
+    return out
+
+
 def run_stage(nwb_root: Path, freed: list[dict] | None = None) -> tuple[int, list[str]]:
     """The daemon's `_nwb_stage`: every activation without an `NwbFile` row,
     skipping freed sessions, superseded activations (a replacement arrived
@@ -247,7 +275,7 @@ def run_stage(nwb_root: Path, freed: list[dict] | None = None) -> tuple[int, lis
     from wl_xsavefile.schema import request
 
     freed = freed or []
-    recorded, errors = 0, []
+    recorded, errors = 0, clear_partials(nwb_root)
     try:
         note_superseded()
     except Exception as exc:  # the builds below must still run

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +18,7 @@ import numpy as np
 from wl_xsavefile.contracts.paths import EYE_SYSTEMS, OPENIRIS_SYSTEM, XEYES_SYSTEM
 from wl_xsavefile.eye.span import eye_span
 from wl_xsavefile.listing import order
+from wl_xsavefile.montage.derive import uncertain_runs
 from wl_xsavefile.nwb.describe import task_name
 from wl_xsavefile.nwb.eye_events import MEASUREMENTS
 from wl_xsavefile.nwb.signals import KINDS, Found, SignalPart, join, safe_words
@@ -1251,16 +1252,59 @@ def _under_runs(session_key: dict, run_rows: list[dict]) -> list[dict]:
             and any(row["start_s"] < run["end_s"] and row["end_s"] > run["start_s"] for run in run_rows)]
 
 
+def _insertions_time(number: int, run_rows: list[dict], stored) -> tuple[BlockSet, list[tuple[float, float, str]], str]:
+    """The parts of the file's runs in which insertion `number` had its probe (`core.PlacedPosition`), the rest of them
+    and why, and why there is no such part, in words, if there is none.
+
+    A place's time goes from run to run, so it has the whole of a run inside which the probe came or went. That run is
+    left out, as the sorting leaves it out (`uncertain_runs`): the time written for it is good to the minute, and which
+    samples are this insertion's is not known. An insertion that no position names was made some other way, and its probe
+    was there throughout."""
+    uncertain = uncertain_runs(stored.flags, number)
+    placed = [position for position in stored.placed if position["insertion_number"] == number]
+    own, away, inside = [], [], []
+    for run in run_rows:
+        start_s, stop_s = float(run["start_s"]), float(run["end_s"])
+        if run.get("run_number") in uncertain:
+            away.append((start_s, stop_s, "position_uncertain"))
+            inside.append(run["run_number"])
+            continue
+        first, last = start_s, stop_s
+        if placed and placed[0]["start_s"] is not None:
+            first, last = max(start_s, placed[0]["start_s"]), min(stop_s, placed[0]["end_s"])
+        elif placed:  # it covers no run
+            last = first
+        if first < last:
+            own.append({"start_s": first, "end_s": last})
+        else:
+            first, last = stop_s, stop_s
+        away += [(a, b, "not_inserted") for a, b in ((start_s, first), (last, stop_s)) if a < b]
+    return BlockSet.of(own), away, _moved_during(inside)
+
+
+def _moved_during(runs: Iterable[int]) -> str:
+    """The reason that `runs`, in which a probe came or went, leave no signal, or "" for none."""
+    if not (named := ", ".join(map(str, sorted(runs)))):
+        return ""
+    return (f"by the times written for it, the probe was put in, moved or taken out during run {named}, so which part "
+            "belongs to this insertion is not known. If that time is corrected to one between two runs, a file built after "
+            "that has the signal")
+
+
 def _signals(session_key: dict, probes: list[dict], run_rows: list[dict], extent: BlockSet,
-             people: dict[str, str]) -> list[SignalPart]:
+             people: dict[str, str], stored) -> list[SignalPart]:
     """The LFP and the MUA of each of the file's probes (`nwb/signals.py`). Each signal file is read once whole, to know
     it for the one that was written, and of its samples nothing is kept.
 
-    The signals are those of the probe's own insertion: a segment that spans a move has them under both. Raises
-    LookupError where a signal is not made yet. `readiness` waits for each."""
+    **The signals are those of the probe's own insertion**, and only of the time it was there (`_insertions_time`, from
+    the montages as `stored`): the recording may begin before, and go on after. A segment that spans a move has them under
+    both insertions. Raises LookupError where a signal is not made yet. `readiness` waits for each."""
     from wl_xsavefile.ephys.preprocessing import STIMULATED
     from wl_xsavefile.events.rigrecords import without_people
     from wl_xsavefile.schema import core, ephys
+
+    def words(said: str) -> str:
+        return without_people(safe_words(said), people)
 
     segments = _under_runs(session_key, run_rows)
     recorded = {(row["segment_id"], row["probe_serial"]) for row in (ephys.ProbeCensus.Probe & session_key).to_dicts()}
@@ -1272,15 +1316,27 @@ def _signals(session_key: dict, probes: list[dict], run_rows: list[dict], extent
             for row in (ephys.SegmentConfig & session_key & {"insertion_number": number}).to_dicts()}
         its = [row for row in segments if (row["system"], row["segment_id"]) in placed
                or (row["system"] == "spikeglx" and (row["segment_id"], probe["serial"]) in recorded)]
+        own, away, nowhere = (None, [], "") if number is None else _insertions_time(number, run_rows, stored)
+        there = [] if own is None else [row for row in its if own.clip(row["start_s"], row["end_s"])]
+        if number is None or not its or (there and not any((row["system"], row["segment_id"]) in placed for row in there)):
+            why = "the probe's sites are not known from its recording"
+            if number is None:
+                moved = {flag["run_number"] for flag in stored.flags if flag["serial"] == probe["serial"]
+                         and flag["insertion_number"] is not None
+                         and flag["run_number"] in uncertain_runs(stored.flags, flag["insertion_number"])}
+                why = _moved_during(moved) or "no insertion of this probe is known"
+            out += [SignalPart(kind, probe["serial"], "not_placed", f"{why}, so its channels were never looked at")
+                    for kind in KINDS]
+            continue
         for kind in KINDS:
-            if not any((row["system"], row["segment_id"]) in placed for row in its):
-                out.append(SignalPart(kind, probe["serial"], "not_placed", (
-                    "no insertion of this probe is known" if number is None else
-                    "the probe's sites are not known from its recording") + ", so its channels were never looked at"))
-                continue
             found = []
-            for row in its:
+            for row in segments:
                 about = {"segment": row["segment_id"], "start_s": float(row["start_s"]), "stop_s": float(row["end_s"])}
+                if row not in there:
+                    # Of a segment outside the insertion's time no more is asked than whether it has the probe.
+                    if row["system"] in {one["system"] for one in its}:
+                        found.append(Found(**about, recorded=row in its))
+                    continue
                 config = placed.get((row["system"], row["segment_id"]))
                 if config is None:
                     found.append(Found(**about, problem=f"{row['segment_id']}: the probe's sites are not known"))
@@ -1290,15 +1346,16 @@ def _signals(session_key: dict, probes: list[dict], run_rows: list[dict], extent
                 if not made:
                     raise LookupError(f"the {kind} of probe {probe['serial']} in {row['segment_id']} is not made yet")
                 if problem := made[0]["problem"]:
-                    found.append(Found(**about, problem=without_people(safe_words(problem), people),
-                                       stimulated=problem.startswith(STIMULATED)))
+                    found.append(Found(**about, problem=words(problem), stimulated=problem.startswith(STIMULATED)))
                     continue
                 looked = {name: held[name] for name in ephys.Preprocessing.primary_key}
                 found.append(Found(
                     **about, path=ephys.signal_path(held), digest=made[0]["digest"],
                     labels={channel["electrode"]: (channel["label"], bool(channel["interpolated"]))
                             for channel in (ephys.Preprocessing.Channel & looked).to_dicts()}))
-            out.append(join(kind, probe["serial"], found, extent, {site["electrode"] for site in probe["electrodes"]}))
+            part = join(kind, probe["serial"], found, extent, {site["electrode"] for site in probe["electrodes"]},
+                        own=own, away=away, nowhere=nowhere)
+            out.append(dataclasses.replace(part, clock_reason=words(part.clock_reason)))
     return out
 
 
@@ -1517,7 +1574,7 @@ def gather(activation_key: dict) -> Gathered:
         condition_notes=condition_notes,
         probes=probes,
         probe_notes=probe_notes,
-        signals=_signals(session_key, probes, run_rows, extent, people),
+        signals=_signals(session_key, probes, run_rows, extent, people, stored_montages),
         trial_notes=(_trial_notes(session_key, run_rows) + _outside_runs_notes(key, session_key, activation["role"])
                      + _kiosk_notes(session_key)),
         rig_record=rig_record,

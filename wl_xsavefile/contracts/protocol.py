@@ -807,9 +807,10 @@ class ListedProbe(BaseModel):
 
     `lfp` and `mua` say how that signal of this recording stands, in the
     words of a data file's `neural_signals`, and never why: `present`, it is
-    made; `failed`, it could not be; `not_placed`, no insertion of the probe
-    is known here, so its channels were not looked at; `stimulated`, the
-    artifacts are not removed yet; and `waiting`, not made yet. Null once the
+    made; `failed`, it could not be; `not_placed`, no insertion of the probe,
+    or none of its sites, is known here, so its channels were not looked at;
+    `stimulated`, the artifacts are not removed yet; and `waiting`, not made
+    yet. Null once the
     session's scratch copy is freed: the signals went with it, and a data
     file built before says itself what it has."""
 

@@ -12,6 +12,7 @@ from wl_xsavefile.montage.derive import (
     PositionIn,
     RunSelection,
     derive,
+    uncertain_runs,
 )
 from wl_xsavefile.montage.edges import RunSpan
 
@@ -124,6 +125,30 @@ def test_an_edge_inside_a_run_is_placed_after_it():
             "S1 on neither side") in [f["message"] for f in d.flags]
     assert ("probe S1's insertion (insertion 2) falls inside run 2: it is placed after run 2, and run 2 is sorted for "
             "probe S1 on neither side") in [f["message"] for f in d.flags]
+
+
+def test_the_run_an_edge_lies_inside_is_uncertain_for_the_insertions_it_names_alone():
+    """The same rule leaves the run out of the sorting and out of the LFP and the MUA (`uncertain_runs`)."""
+    others = (pos(3, M(8, 50), serial="S2"),)
+    d = derive(facts((pos(1, M(8, 50), S(9, 6, 50), "moved"), pos(2, S(9, 6, 50)), *others)))
+    assert [uncertain_runs(d.flags, number) for number in (1, 2, 3)] == [{2}, {2}, set()]
+    assert uncertain_runs(derive(facts(MOVE)).flags, 1) == set()
+    # A flag of another kind names a run too.
+    named = [{"code": "position_edge_ambiguous", "insertion_number": 1, "run_number": 7}]
+    assert uncertain_runs(named, 1) == set()
+
+
+@pytest.mark.parametrize("ended_at", [M(9, 5), M(9, 6), M(9, 7), M(9, 15), S(9, 5, 30)])
+@pytest.mark.parametrize("source", ["barcode", "manifest"])
+def test_a_withdrawal_in_the_minute_the_only_run_ended_or_after_it_leaves_nothing_out(ended_at, source):
+    """The run stops at 09:05:20."""
+    d = derive(facts((pos(1, M(8, 50), ended_at, "withdrawn"),), runs=(RunSpan(1, 5.0, 320.0),), t0_source=source))
+    assert (d.status, d.flags) == ("placed", ()) and probes_of(d) == [(DerivedProbe("S1", 1, "A", (1,)),)]
+
+
+def test_a_withdrawal_written_a_minute_too_early_leaves_the_run_out_until_it_is_corrected():
+    d = derive(facts((pos(1, M(8, 50), M(9, 4), "withdrawn"),), runs=(RunSpan(1, 5.0, 320.0),)))
+    assert uncertain_runs(d.flags, 1) == {1} and probes_of(d) == [(DerivedProbe("S1", 1, None, ()),)]
 
 
 AMBIGUOUS = (pos(1, M(8, 50), M(9, 7), "moved"), pos(2, M(9, 7)))

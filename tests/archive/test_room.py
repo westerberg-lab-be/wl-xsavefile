@@ -84,7 +84,7 @@ def _raises_what_cannot_be_sent():
 
 def test_a_process_that_dies_is_an_oserror_that_says_of_what():
     with pytest.raises(OSError, match="SIGSEGV"):
-        apart(_killed, signal.SIGSEGV)
+        apart(_killed, signal.SIGSEGV, os.getpid())
     with pytest.raises(OSError, match="7"):
         apart(os._exit, 7)
 
@@ -125,5 +125,7 @@ def test_large_arguments_are_not_copied_on_the_way(tmp_path):
     assert ended.returncode == 0, ended.stderr
 
 
-def _killed(by):
+def _killed(by, caller):
+    """Never the process that runs the tests."""
+    assert os.getpid() != caller, "the process that was to be killed is the test's own"
     os.kill(os.getpid(), by)

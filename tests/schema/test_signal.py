@@ -3,6 +3,7 @@ and the MUA of every probe in every segment, as files beside the session's folde
 
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 
@@ -377,6 +378,21 @@ def test_a_signal_that_is_to_be_made_again_is_waited_for(one, prefix):
     assert said() == ("present", "waiting")
     ephys.Signal.populate(one)
     assert said() == ("present", "present")
+
+
+def test_of_two_signals_of_the_same_filters_the_first_made_is_the_one_that_holds(one):
+    """The second is by other parameters of the signal's own, and could not be made."""
+    from wl_xsavefile.schema import ephys, paramset
+
+    (row,) = _rows(one, kind="lfp")
+    other = paramset.register("lfp", {"lfp_lowpass_hz": 90.0})
+    second = {**row, "signal_idx": other, "problem": "bad", "made_at": row["made_at"] + datetime.timedelta(seconds=1)}
+    ephys.Signal.insert1(second, allow_direct_insert=True)
+    try:
+        (states,) = ephys.signal_states([one]).values()
+        assert states["lfp"] == "present" and ephys.held_signal(_segment(one), "lfp") == _where(row)
+    finally:
+        (ephys.Signal & _where(second)).delete(prompt=False)
 
 
 def test_a_probe_that_stimulated_says_so_and_two_insertions_have_the_worse(one, monkeypatch):

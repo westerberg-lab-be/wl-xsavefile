@@ -7,7 +7,11 @@ import datetime
 import errno
 import json
 import os
+import shutil
 import signal
+import subprocess
+import time
+from sys import executable
 
 import h5py
 import numpy as np
@@ -15,10 +19,11 @@ import pytest
 
 from tests.nwb.signal_files import found, planted_uv
 from tests.peak_memory import peak_of
-from wl_xsavefile.nwb.assemble import write_file
+from wl_xsavefile.nwb import assemble
 from wl_xsavefile.nwb.signals import Found, SignalPart, join
 from wl_xsavefile.nwb.trim import BlockSet
-from wl_xsavefile.nwb.write import partial_of
+from wl_xsavefile.nwb.write import clear_partials
+from wl_xsavefile.nwb.write import whole as write_whole
 
 BLOCKS = BlockSet(((2.0, 5.0), (9.0, 15.0)))
 #: Two probes with sites in common, whose columns are in no order. The second to be recorded is the first insertion.
@@ -154,7 +159,7 @@ def test_what_is_said_of_each_signal(path):
         lfp = row["signal"] == "lfp"
         assert (row["sampling_rate_hz"], row["edge_ms"], row["early_ms"]) == ((500, 6.0, 1.13) if lfp else (1000, 3.1, 0.74))
         assert (row["reference"], row["clock"], row["clock_method"], row["clock_reason"], row["reason"]) == (
-            "none" if lfp else "global_cmr", "session", "file_header", "no wave", "")
+            "none" if lfp else "global_cmr", "session", "file_header", "from 11.5 to 15.0 s: no wave", "")
         steps = json.loads(row["filters"])
         assert [step["corners_hz"] for step in steps if "corners_hz" in step] == (
             [[200.0]] if lfp else [[300.0], [500.0, 5000.0], [400.0]])
@@ -256,11 +261,11 @@ def test_a_session_without_a_probe_has_both_tables_and_they_are_empty(tmp_path):
 def test_the_notes_name_what_the_file_lacks(signals):
     from wl_xsavefile.nwb.signals import absences
 
-    parts = [signals[0], SignalPart("mua", "P2", "failed", "bad"), SignalPart("lfp", "P1", "no_samples"),
+    parts = [signals[0], SignalPart("mua", "P2", "failed", "bad"), SignalPart("lfp", "P1", "no_samples", "it was elsewhere"),
              SignalPart("mua", "P1", "not_placed", "no insertion")]
     assert absences(PROBES, parts) == [
         "insertion-1 has no MUA in this file: bad",
-        "insertion-2 has no LFP in this file: the probe recorded nothing inside the file's runs"]
+        "insertion-2 has no LFP in this file: it was elsewhere"]
 
 
 def test_a_segment_that_failed_is_a_gap_and_a_note(tmp_path):
@@ -323,34 +328,91 @@ def test_a_signal_file_that_goes_while_it_is_copied_leaves_no_file(signals, tmp_
     assert list((tmp_path / "nwb").iterdir()) == []
 
 
-def test_a_file_that_the_disk_has_no_room_for_is_not_begun(signals, tmp_path):
+def test_a_file_that_the_disk_has_no_room_for_is_not_begun(signals, tmp_path, monkeypatch):
     """A disk that fills while HDF5 writes can end the process, with no exception to catch. So the room is looked at
-    first, here on this machine's own disk, for a signal of 16 PB."""
-    long = dataclasses.replace(signals[0], n_samples=10**15)
+    first, here on a disk with 5 GB left for a signal of 16 GB. (Not a signal larger than any disk: hdmf's iterator takes
+    43 bytes for each million samples, and 43 GB of them once ended another test's process.)"""
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(10**14, 10**14, 5 * 10**9))
+    long = dataclasses.replace(signals[0], n_samples=10**9)
     with pytest.raises(OSError) as raised:
         write(tmp_path / "nwb" / "a.nwb", PROBES, [long])
     assert raised.value.errno == errno.ENOSPC and list((tmp_path / "nwb").iterdir()) == []
 
 
-class _KilledHalfway:
-    """In the process that writes: what it had written is there, and it is gone."""
-
-    def __init__(self, path):
-        self.path = path
-
-    def __reduce__(self):
-        return _killed_halfway, (self.path,)
-
-
-def _killed_halfway(path):
-    partial_of(path).write_bytes(b"half")
+def _halfway(caller, path):
+    """In the process that writes: what it had written is there, and it is gone. Never the `caller`'s own."""
+    assert os.getpid() != caller, "the process that was to be killed is the test's own"
+    path.write_bytes(b"half")
     os.kill(os.getpid(), signal.SIGSEGV)
 
 
-def test_a_process_that_ends_while_it_writes_leaves_no_half_of_a_file(tmp_path):
+def test_a_process_that_ends_while_it_writes_leaves_no_half_of_a_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(assemble, "_write", _halfway)
     with pytest.raises(OSError, match="SIGSEGV"):
-        write_file(_KilledHalfway(tmp_path / "a.nwb"), tmp_path / "a.nwb")
+        assemble.write_file(os.getpid(), tmp_path / "a.nwb")
     assert list(tmp_path.iterdir()) == []
+
+
+_LEFT = """
+import pathlib, sys
+from tests.nwb import test_signals_written as tests
+from wl_xsavefile.nwb import assemble
+assemble._write = tests._slowly
+assemble.write_file(None, pathlib.Path(sys.argv[1]))
+"""
+
+
+def _slowly(_data, path):
+    """Half of a file, then the rest when it is told to, and a word that it is done."""
+    path.write_bytes(b"old")
+    folder = path.parent.parent
+    (folder / "begun").touch()
+    while not (folder / "go").exists():
+        time.sleep(0.02)
+    with open(path, "ab") as file:
+        file.write(b"er")
+    (folder / "done").touch()
+
+
+def _until(there) -> None:
+    for _ in range(3000):
+        if there():
+            return
+        time.sleep(0.02)
+    raise AssertionError("it never came")
+
+
+def test_a_writer_that_outlives_its_daemon_puts_nothing_into_place(tmp_path):
+    """The daemon is killed, its writer goes on, and the next daemon writes the same file meanwhile."""
+    path = tmp_path / "nwb" / "a.nwb"
+    daemon = subprocess.Popen([executable, "-c", _LEFT, str(path)], env={**os.environ, "PYTHONPATH": os.getcwd()})
+    try:
+        _until((tmp_path / "begun").exists)
+        daemon.kill()
+        daemon.wait()
+        (left,) = path.parent.iterdir()
+        with write_whole(path) as partial:
+            assert partial != left
+            partial.write_bytes(b"ne")
+            (tmp_path / "go").touch()
+            _until((tmp_path / "done").exists)
+            time.sleep(0.5)
+            assert not path.exists() and partial.read_bytes() == b"ne"
+            partial.write_bytes(b"new")
+        assert path.read_bytes() == b"new"
+    finally:
+        daemon.kill()
+        (tmp_path / "go").touch()
+
+
+def test_what_was_never_whole_is_removed_and_nothing_else(tmp_path):
+    folder = tmp_path / "monk01" / "2025-06-10_01"
+    folder.mkdir(parents=True)
+    for name in ("a.nwb", "a.nwb.0123456789ab.partial", "b.nwb.partial"):
+        (folder / name).touch()
+    (folder / "c.partial").mkdir()
+    (said,) = clear_partials(tmp_path)
+    assert "c.partial" in said and sorted(found.name for found in folder.iterdir()) == ["a.nwb", "c.partial"]
 
 
 def test_the_room_a_file_needs_is_all_it_holds_uncompressed(path, signals, monkeypatch, tmp_path):
@@ -373,7 +435,6 @@ import json, pathlib, sys
 from tests.nwb.test_signals_written import _probe, write
 from wl_xsavefile.nwb.signals import Found, join
 from wl_xsavefile.nwb.trim import BlockSet
-from wl_xsavefile.nwb.write import partial_of
 on = list(range(384))
 labels = {e: ("good", False) for e in on}
 found = [Found("a", 0.0, 1e9, path=pathlib.Path(args[0]), labels=labels)]

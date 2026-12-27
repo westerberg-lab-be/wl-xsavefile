@@ -2085,11 +2085,11 @@
     },
     "state": {
      "kind": "str",
-     "means": "Whether the file has it: present: the file has it, and no part of it failed; partial: the file has it, but one or more of the probe's SpikeGLX files gave none, and reason says why; failed: it could not be made, and reason says why; no_samples: the probe recorded nothing inside the file's runs; sites_differ: the probe's sites changed inside the file's runs, or are not in the file's electrode table; not_placed: no insertion of the probe is known, so its channels were never looked at; stimulated: the probe stimulated, and the artifacts are not removed yet."
+     "means": "Whether the file has it: present: the file has it, and no part of it failed; partial: the file has it, but one or more of the probe's SpikeGLX files gave none, and reason says why; failed: it could not be made, and reason says why; no_samples: nothing inside the file's runs was recorded of the probe at this insertion, and reason says why; sites_differ: the probe's sites changed inside the file's runs, or are not in the file's electrode table; not_placed: no insertion of the probe, or none of its sites, is known, so its channels were never looked at; stimulated: the probe stimulated, and the artifacts are not removed yet."
     },
     "reason": {
      "kind": "str",
-     "means": "Why there is none, in words; or, with state partial, why a SpikeGLX file gave none, a gap whose why is failed. Always empty with present."
+     "means": "Why there is none, in words; or, with state partial, why a SpikeGLX file gave none. That is a gap whose why is failed, unless what the file covers of the runs is shorter than one sampling period. Always empty with present."
     },
     "series": {
      "kind": "str",
@@ -2097,7 +2097,7 @@
     },
     "sampling_rate_hz": {
      "kind": "float",
-     "means": "Samples a second by the probe's own clock; NaN for none. Each sample's time is in the series' timestamps, and they jump at a gap."
+     "means": "Samples a second by the probe's own clock, as the first of its SpikeGLX files states it; NaN for none. It is nominal: the rates of the probe's files may differ by a few millionths, and what holds is each sample's time in the series' timestamps, which jump at a gap."
     },
     "edge_ms": {
      "kind": "float",
@@ -2125,7 +2125,7 @@
     },
     "clock_reason": {
      "kind": "str",
-     "means": "Why not by the wave, in words, with file_header; empty else."
+     "means": "Why not by the wave, in words, with file_header; empty else. Where only some of the probe's SpikeGLX files are timed so, it names from which session second to which."
     }
    },
    "optional": {}
@@ -2152,7 +2152,7 @@
     },
     "why": {
      "kind": "str",
-     "means": "Why it has none: not_recorded: the probe's samples were lost, or it was not recording yet, or no longer; between_segments: SpikeGLX was stopped and started again; failed: the signal could not be made of this SpikeGLX file, and the reason in neural_signals says why. A stretch of more than one cause has one row, which says the first of failed, between_segments, not_recorded."
+     "means": "Why it has none: not_recorded: the probe's samples were lost, or it was not recording yet, or no longer, or a SpikeGLX file had other probes and not this one; between_segments: SpikeGLX was stopped and started again; failed: the signal could not be made of this SpikeGLX file, and the reason in neural_signals says why; not_inserted: the probe was not at this insertion during this run; position_uncertain: the probe was put in, moved or taken out during this run, so which part belongs to this insertion is not known. A stretch of more than one cause has one row, which says the first of failed, not_inserted, position_uncertain, between_segments, not_recorded."
     }
    },
    "optional": {}

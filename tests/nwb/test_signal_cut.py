@@ -120,11 +120,14 @@ def test_a_gap_is_all_that_has_no_value(tmp_path):
     ([("a", 0, 5, [(4.5, 5)]), ("b", 6, 9, [(6, 6.5)])], "between_segments"),
     ([("a", 0, 5, [(4.5, 5)]), ("b", 6, 7, "bad"), ("c", 8, 9, [])], "failed"),
     ([("a", 0, 5, []), ("b", 6, 7, [(6, 7)]), ("c", 8, 9, [])], "between_segments"),
-    ([("a", 0, 5, [(4.5, 5)]), ("b", 20, 21, [])], "between_segments")])
+    ([("a", 0, 5, [(4.5, 5)]), ("b", 20, 21, [])], "between_segments"),
+    # The file between recorded other probes and not this one, so the restarts are not why.
+    ([("a", 0, 5, []), ("b", 6, 7, None), ("c", 8, 9, [])], "not_recorded"),
+    ([("a", 0, 5, []), ("b", 6, 7, None), ("c", 8, 8.2, "bad"), ("d", 8.3, 9, [])], "failed")])
 def test_what_a_gap_of_several_causes_says(tmp_path, segments, why):
     """The first of `GAPS_FIRST` that is in it: a file that failed is always named, as `partial` promises."""
-    segments = [Found(name, start, stop, problem=what) if isinstance(what, str)
-                else found(tmp_path, "lfp", ON, start, stop, name=name, gaps=what) for name, start, stop, what in segments]
+    segments = [Found(name, start, stop, recorded=False) if what is None else
+                Found(name, start, stop, problem=what) if isinstance(what, str) else found(tmp_path, "lfp", ON, start, stop, name=name, gaps=what) for name, start, stop, what in segments]
     part = join("lfp", "P", segments, _blocks((1, 8.5)), ON)
     assert set(GAPS_FIRST) == set(GAPS)
     assert [one[2] for one in part.gaps] == [why]
@@ -156,7 +159,9 @@ def test_a_stretch_without_a_value_meets_a_gap_and_no_value_is_in_one(tmp_path, 
     at, segments = float(rng.uniform(0, 2)), []
     for name in "abcd"[:rng.integers(1, 5)]:
         stop = at + float(rng.uniform(0.02, 6))
-        if rng.random() < 0.25:
+        if rng.random() < 0.1:
+            segments.append(Found(name, at, stop, recorded=False))
+        elif rng.random() < 0.25:
             segments.append(Found(name, at, stop, problem="bad"))
         else:
             lost, here = [], at if rng.random() < 0.3 else at + float(rng.exponential(0.5))
@@ -168,9 +173,14 @@ def test_a_stretch_without_a_value_meets_a_gap_and_no_value_is_in_one(tmp_path, 
         at = stop + float(rng.choice([0.0005, 0.003, 0.5]))
     edges = np.sort(rng.uniform(0, at + 1, 2 * rng.integers(1, 5))).tolist()
     blocks = _blocks(*zip(edges[::2], edges[1::2]))
-    part = join(kind, "P", segments, blocks, ON)
+    # Where the probe was: some of the runs, or a part of one.
+    where = [(run, rng.choice(["here", "here", "not_inserted", "position_uncertain"])) for run in blocks.intervals]
+    own, away = _blocks(*(run for run, why in where if why == "here")), [(*run, why) for run, why in where if why != "here"]
+    part = join(kind, "P", segments, blocks, ON, own=own, away=away)
     if part.has_signal:
         gaps_fit(_times(part), part.gaps, blocks, RATES[kind])
+        assert own.contains(_times(part)).all() and {gap for gap in part.gaps if gap[2] in dict(
+            not_inserted=1, position_uncertain=1)} == {(float(a), float(b), why) for a, b, why in away}
 
 
 def test_the_largest_step_of_the_segments_is_the_probes(tmp_path):
@@ -197,11 +207,68 @@ def test_the_worse_of_two_clocks_edges_and_labels_is_the_probes(tmp_path):
         found(tmp_path, "lfp", ON, 6, 9, name="b", clock_method="header", clock_reason="no wave", edge_ms=7.0,
               early_ms=1.0, labels={**good, 385: ("out", False), 386: ("dead", False)})]
     part = join("lfp", "P", segments, _blocks((0, 9)), ON)
-    assert (part.clock_method, part.clock_reason, part.edge_ms, part.early_ms) == ("header", "no wave", 7.0, 1.13)
+    assert (part.clock_method, part.clock_reason, part.edge_ms, part.early_ms) == (
+        "header", "from 6.0 to 9.0 s: no wave", 7.0, 1.13)
     assert part.labels == {385: ("out", False), 3: ("dead", True), 386: ("dead", True), 1: ("out", False)}
     first = join("lfp", "P", segments, _blocks((0, 5)), ON)
     assert (first.clock_method, first.clock_reason, first.edge_ms) == ("wave", "", 6.0)
     assert first.labels == segments[0].labels
+
+
+def test_only_the_files_timed_by_their_headers_are_named_and_from_when_to_when(tmp_path):
+    """The worst clock holds for all of a probe, so its words say of which seconds."""
+    def part(*clocks):
+        said = [{} if reason is None else {"clock_method": "header", "clock_reason": reason} for reason in clocks]
+        segments = [found(tmp_path, "lfp", ON, 10 * k, 10 * k + 8, name=f"{k}{len(clocks)}", **about)
+                    for k, about in enumerate(said)]
+        return join("lfp", "P", segments, _blocks((1, 27)), ON).clock_reason
+
+    assert part(None, "no wave", None) == "from 10.0 to 18.0 s: no wave"
+    assert part("no wave", None, "too few edges") == "from 1.0 to 8.0 s: no wave; from 20.0 to 27.0 s: too few edges"
+    assert part("no wave", "no wave") == "no wave"
+
+
+# -- where the probe was ----------------------------------------------------------------------------------------------
+
+
+def test_a_signal_is_its_insertions_only_while_the_probe_was_there(tmp_path):
+    """The recording goes on after the probe was taken out, and begins before it was put in."""
+    whole = found(tmp_path, "mua", ON, 0, 20)
+    runs = _blocks((1, 5), (6, 9), (10, 15))
+    away = [(1.0, 5.0, "not_inserted"), (10.0, 15.0, "position_uncertain")]
+    part = join("mua", "P", [whole], runs, ON, own=_blocks((6, 9)), away=away)
+    assert (part.state, part.reason) == ("present", "")
+    assert _times(part)[[0, -1]].tolist() == [6.0, 8.999] and part.n_samples == 3000
+    assert part.gaps == tuple(away)
+    # Inside one run too, should a place's time ever end there.
+    away = [(1, 2, "not_inserted"), (3, 5, "not_inserted")]
+    part = join("mua", "P", [whole], _blocks((1, 5)), ON, own=_blocks((2, 3)), away=away)
+    assert part.gaps == ((1.0, 2.0, "not_inserted"), (pytest.approx(3.0), 5.0, "not_inserted"))
+    assert part.n_samples == 1000
+
+
+def test_a_recording_of_the_probe_elsewhere_fails_nothing(tmp_path):
+    """The second file could not be made, and has other sites: neither is this insertion's."""
+    runs, own, away = _blocks((1, 5), (6, 9)), _blocks((1, 5)), [(6, 9, "not_inserted")]
+    first = found(tmp_path, "lfp", ON, 0, 5.5)
+    for second in (Found("b", 5.8, 9, problem="bad"), found(tmp_path, "lfp", [385, 3, 386, 2], 5.8, 9, name="b")):
+        part = join("lfp", "P", [first, second], runs, ON, own=own, away=away)
+        assert (part.state, part.reason, part.gaps) == ("present", "", ((6.0, 9.0, "not_inserted"),))
+    # A file that failed and goes on after the probe left failed only until then.
+    second = Found("b", 4, 9, problem="bad")
+    part = join("lfp", "P", [found(tmp_path, "lfp", ON, 0, 3.9, name="c"), second], runs, ON, own=own, away=away)
+    assert part.state == "partial" and [gap[2] for gap in part.gaps] == ["failed", "not_inserted"]
+
+
+@pytest.mark.parametrize(("own", "runs", "words"), [
+    ((), ((1, 5),), "was not at this insertion"), (((10, 12),), ((1, 5), (10, 12)), "recorded nothing")])
+def test_an_insertion_of_which_nothing_was_recorded(tmp_path, own, runs, words):
+    segments = [found(tmp_path, "lfp", ON, 0, 9), Found("b", 9.5, 9.9, problem="bad")]
+    state, reason = _absent(join("lfp", "P", segments, _blocks(*runs), ON, own=_blocks(*own)))
+    assert state == "no_samples" and words in reason
+    # Why it was not there, where that is known better.
+    assert _absent(join("lfp", "P", segments, _blocks((1, 5)), ON, own=_blocks(), nowhere="moved in run 1")) == (
+        "no_samples", "moved in run 1")
 
 
 # -- why there is none ------------------------------------------------------------------------------------------------
@@ -216,7 +283,8 @@ def _absent(part) -> tuple:
 
 def test_blocks_that_hold_no_sample(tmp_path):
     one = found(tmp_path, "lfp", ON, 0, 5, gaps=[(1, 3)])
-    assert _absent(join("lfp", "P", [one], _blocks((1.5, 2.5), (6, 7)), ON)) == ("no_samples", "")
+    state, reason = _absent(join("lfp", "P", [one], _blocks((1.5, 2.5), (6, 7)), ON))
+    assert state == "no_samples" and "recorded nothing" in reason
 
 
 def test_a_segment_without_a_signal_is_a_gap_where_another_has_one(tmp_path):
@@ -252,6 +320,11 @@ def test_segments_that_do_not_belong_together(tmp_path):
         "failed", "its SpikeGLX files were not all filtered alike")
     slower = found(tmp_path, "mua", ON, 6, 9, name="e", rate_hz=990.0)
     assert join("mua", "P", [first, slower], _blocks((0, 9)), ON).state == "failed"
+    # Nor is a rate a few millionths off, after a new calibration: the first file's is said, and the times hold.
+    near = found(tmp_path, "mua", ON, 6, 9, name="f", rate_hz=1000.02)
+    part = join("mua", "P", [first, near], _blocks((0, 9)), ON)
+    assert (part.state, part.rate_hz) == ("present", 1000.0)
+    assert join("mua", "P", [near, first], _blocks((0, 9)), ON).rate_hz == 1000.0
     # A label or a threshold is no other filter.
     same = found(tmp_path, "mua", ON, 6, 9, name="c", labels=None, dead=-0.4)
     assert join("mua", "P", [first, same], _blocks((0, 9)), ON).state == "present"

@@ -12,7 +12,7 @@ Gaps are indexed 0..n as in `edges`. A position placed from gap `s` to gap `e` c
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -94,6 +94,10 @@ class Derivation:
     derived_seq: int | None = None  # echoes DerivationInput.set_seq at every status
 
 
+#: The flag of an edge whose time lies inside a run.
+_INSIDE_RUN = "position_edge_inside_run"
+
+
 def _flag(
     code: str, message: str, run_number: int | None = None, *,
     serial: str | None = None, insertion_number: int | None = None, edge: Literal["start", "end"] | None = None,
@@ -132,8 +136,9 @@ def _one_montage(runs: tuple[RunSpan, ...]) -> tuple[DerivedMontage, ...]:
 def _place_edge(
     p: PositionIn, edge: Literal["insertion", "end"], at: datetime, named: int | None,
     facts: DerivationInput, flags: list[dict],
-) -> tuple[int | None, int | None]:
-    """The edge's gap (None when it cannot be placed) and the run an `inside` edge leaves out."""
+) -> int | None:
+    """The edge's gap, None when it cannot be placed. `flags` gains what is to be said of it, and so the run an `inside`
+    edge leaves out (`uncertain_runs`)."""
     field = "inserted_after_run" if edge == "insertion" else "ended_after_run"
     runs = facts.runs
     at_edge = {"serial": p.serial, "insertion_number": p.insertion_number,
@@ -143,15 +148,15 @@ def _place_edge(
     placement = place(lo, hi, runs, named_after_run=named)
     when = at.isoformat(sep=" ")
     if placement.kind == "gap":
-        return placement.gap, None
+        return placement.gap
     if placement.kind == "inside":
         r = placement.run_number
         flags.append(_flag(
-            "position_edge_inside_run",
+            _INSIDE_RUN,
             f"{who} falls inside run {r}: it is placed after run {r}, and run {r} is sorted for probe {p.serial} on "
             f"neither side",
             run_number=r, **at_edge))
-        return placement.gap, r
+        return placement.gap
     if placement.kind == "ambiguous":
         where = " or ".join(gap_name(g, runs) for g in placement.candidates)
         flags.append(_flag(
@@ -170,7 +175,15 @@ def _place_edge(
             f"{who} names run {placement.run_number} in {field}, which is not a measured run of this session; no "
             f"montage is listed until it names one",
             **at_edge))
-    return None, None
+    return None
+
+
+def uncertain_runs(flags: Iterable[Mapping], insertion_number: int) -> frozenset[int]:
+    """**The runs during which a probe was put into insertion `insertion_number`, moved out of it or taken out**, by the
+    times written for it, so that no part of them is known to be the insertion's. `flags` are the derivation's. Neither the
+    sorting (`derive`) nor the LFP and the MUA (`nwb/gather.py`) takes anything of such a run, on either side."""
+    return frozenset(flag["run_number"] for flag in flags
+                     if flag["code"] == _INSIDE_RUN and flag["insertion_number"] == insertion_number)
 
 
 def _wall_order(positions: tuple[PositionIn, ...]) -> list[PositionIn]:
@@ -183,15 +196,15 @@ def _place_positions(facts: DerivationInput, flags: list[dict]) -> list[_Placed]
     placed: list[_Placed] = []
     unplaced = False
     for p in _wall_order(facts.positions):
-        start, start_out = _place_edge(p, "insertion", p.inserted_at, p.inserted_after_run, facts, flags)
+        start = _place_edge(p, "insertion", p.inserted_at, p.inserted_after_run, facts, flags)
         if p.ended_at is None:
-            end, end_out = n, None
+            end = n
         else:
-            end, end_out = _place_edge(p, "end", p.ended_at, p.ended_after_run, facts, flags)
+            end = _place_edge(p, "end", p.ended_at, p.ended_after_run, facts, flags)
         if start is None or end is None:
             unplaced = True
             continue
-        placed.append(_Placed(p, start, end, frozenset(r for r in (start_out, end_out) if r is not None)))
+        placed.append(_Placed(p, start, end, uncertain_runs(flags, p.insertion_number)))
 
     # D15: a position that ends before it starts, or a later position of one serial placed before an earlier one ends.
     contradicted = False

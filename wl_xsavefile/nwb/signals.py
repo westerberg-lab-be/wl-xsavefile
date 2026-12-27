@@ -35,20 +35,24 @@ STATES = {
     "present": "the file has it, and no part of it failed",
     "partial": "the file has it, but one or more of the probe's SpikeGLX files gave none, and reason says why",
     "failed": "it could not be made, and reason says why",
-    "no_samples": "the probe recorded nothing inside the file's runs",
+    "no_samples": "nothing inside the file's runs was recorded of the probe at this insertion, and reason says why",
     "sites_differ": "the probe's sites changed inside the file's runs, or are not in the file's electrode table",
-    "not_placed": "no insertion of the probe is known, so its channels were never looked at",
+    "not_placed": "no insertion of the probe, or none of its sites, is known, so its channels were never looked at",
     "stimulated": "the probe stimulated, and the artifacts are not removed yet",
 }
 #: Why a stretch inside the file's runs has no samples.
 GAPS = {
-    "not_recorded": "the probe's samples were lost, or it was not recording yet, or no longer",
+    "not_recorded": "the probe's samples were lost, or it was not recording yet, or no longer, or a SpikeGLX file had "
+                    "other probes and not this one",
     "between_segments": "SpikeGLX was stopped and started again",
     "failed": "the signal could not be made of this SpikeGLX file, and the reason in neural_signals says why",
+    "not_inserted": "the probe was not at this insertion during this run",
+    "position_uncertain": "the probe was put in, moved or taken out during this run, so which part belongs to this "
+                          "insertion is not known",
 }
-#: What a gap of more than one cause says: the first of these that is in it. A file that failed is always named, since
-#: the state `partial` points to it; and a restart says more than samples lost beside it.
-GAPS_FIRST = ("failed", "between_segments", "not_recorded")
+#: What a gap of more than one cause says: the first of these that is in it. A file that failed comes first, since the
+#: state `partial` points to it; and a restart says more than samples lost beside it.
+GAPS_FIRST = ("failed", "not_inserted", "position_uncertain", "between_segments", "not_recorded")
 #: The worst first: what an electrode is called whose label is not the same in every SpikeGLX file.
 _WORST = ("dead", "noise", "out", "good")
 
@@ -57,12 +61,14 @@ _WORST = ("dead", "noise", "out", "good")
 class Found:
     """What `ephys.Signal` holds of one probe in one segment that overlaps the file's runs. With a `problem` there is no
     signal; else `path` is its file, whose blake3 is `digest`, and `labels` each electrode's label and whether it is
-    interpolated. `start_s` and `stop_s` are the segment's."""
+    interpolated. Not `recorded`: the segment has other probes, and not this one. `start_s` and `stop_s` are the
+    segment's."""
 
     segment: str
     start_s: float
     stop_s: float
     problem: str = ""
+    recorded: bool = True
     stimulated: bool = False
     path: Path | None = None
     digest: str | None = None
@@ -120,27 +126,40 @@ def cut(times: Sequence[float], blocks: BlockSet) -> list[slice]:
     return found
 
 
-def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites: Collection[int]) -> SignalPart:
-    """The probe's signal over `found`, the segments in the order of time, inside `blocks`. `sites` are the electrodes
-    that the file's table has of this probe.
+def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites: Collection[int],
+         own: BlockSet | None = None, away: Iterable[tuple[float, float, str]] = (), nowhere: str = "") -> SignalPart:
+    """The probe's signal over `found`, the segments, inside `blocks`, the file's runs. `sites` are the electrodes that
+    the file's table has of this probe.
+
+    **Only what lies in `own` is the insertion's**, the time the probe was at it (None: all of it). What was recorded
+    outside is left out, and a segment wholly outside has no say in anything. `away` are the stretches of the runs that
+    are not in `own`, and why, and `nowhere` why there is no `own` in the runs at all, in words.
 
     A segment without a signal is a gap where another has one. The columns are in the order of the first segment's.
     `gaps` are all the stretches of `blocks` without a value (`_empty`)."""
     from wl_xsavefile.ephys.signal_file import open_signal
 
     found = sorted(found, key=lambda one: one.start_s)
+    # Between two files that both have the probe, SpikeGLX was stopped. A file between them without it recorded others.
+    causes = [*away, *((before.stop_s, after.start_s, "between_segments") for before, after in zip(found, found[1:])
+                       if before.recorded and after.recorded)]
+    its = blocks if own is None else BlockSet(tuple(part for block in own.intervals for part in blocks.clip(*block)))
+    found = [one for one in found if one.recorded and its.clip(one.start_s, one.stop_s)]
+    if not its.intervals:
+        return SignalPart(kind, probe, "no_samples",
+                          nowhere or "the probe was not at this insertion during the file's runs")
     problems = list(dict.fromkeys(one.problem for one in found if one.problem))
     reason = "; ".join(problems)
     pieces, used, abouts, spans = [], [], [], []
-    held, causes = [], []  # the first and last time of each run of values, and what failed
+    held = []  # the first and last time of each run of values
     electrodes: tuple[int, ...] = ()
     for one in found:
         if one.problem:
-            causes.append((one.start_s, one.stop_s, "failed"))
+            causes += [(start_s, stop_s, "failed") for start_s, stop_s in its.clip(one.start_s, one.stop_s)]
             continue
         with open_signal(one.path, one.digest) as signal:
             lost = signal.gaps.tolist()
-            parts = cut(signal.time_s, blocks)
+            parts = cut(signal.time_s, its)
             if not parts:
                 continue
             columns = tuple(signal.electrodes.tolist())
@@ -155,7 +174,8 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
             used.append(one)
     if not pieces:
         if not problems:
-            return SignalPart(kind, probe, "no_samples")
+            return SignalPart(kind, probe, "no_samples",
+                              "the probe recorded nothing inside the file's runs while it was at this insertion")
         every = all(one.stimulated for one in found if one.problem)
         return SignalPart(kind, probe, "stimulated" if every else "failed", reason)
     if not set(electrodes) <= set(sites):
@@ -163,24 +183,32 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
     if any(before[1] >= after[0] for before, after in zip(spans, spans[1:])):
         return SignalPart(kind, probe, "failed", "two of its SpikeGLX files overlap in session time")
     filters = _filters(abouts)
-    rates = {float(about["rate_hz"]) for about in abouts}
-    if filters is None or len(rates) > 1:
+    rates = [float(about["rate_hz"]) for about in abouts]
+    if filters is None or any(abs(rate - rates[0]) > _ALIKE * rates[0] for rate in rates):
         return SignalPart(kind, probe, "failed", "its SpikeGLX files were not all filtered alike")
-    rate_hz = rates.pop()
-    between = [(before.stop_s, after.start_s, "between_segments") for before, after in zip(found, found[1:])]
-    gaps = _empty(held, causes + between, blocks, 1 / rate_hz)
-    # A probe is as well timed as the worst of its files.
-    worst = [about for about in abouts if about["clock_method"] == "header"] or abouts[:1]
+    gaps = _empty(held, causes, blocks, 1 / rates[0])
     return SignalPart(
         kind, probe, "partial" if problems else "present", reason, electrodes, tuple(pieces), tuple(gaps),
         scale_uv=max(piece.scale_uv for piece in pieces),
-        n_samples=sum(piece.part.stop - piece.part.start for piece in pieces), rate_hz=rate_hz,
+        n_samples=sum(piece.part.stop - piece.part.start for piece in pieces), rate_hz=rates[0],
         edge_ms=max(float(about["edge_ms"]) for about in abouts),
         early_ms=max(float(about["early_ms"]) for about in abouts), filters=filters,
-        reference=str(abouts[0]["reference"]),
-        clock_method=str(worst[0]["clock_method"]),
-        clock_reason="; ".join(dict.fromkeys(str(about["clock_reason"]) for about in worst if about["clock_reason"])),
-        labels=_labels(electrodes, used))
+        reference=str(abouts[0]["reference"]), **_clock(abouts, spans), labels=_labels(electrodes, used))
+
+
+#: How far the rates of a probe's files may be apart, as a part of them. A new calibration moves one by millionths.
+_ALIKE = 1e-3
+
+
+def _clock(abouts: Sequence[Mapping], spans: Sequence[tuple[float, float]]) -> dict[str, str]:
+    """A probe is as well timed as the worst of its files. Where only some are timed by their headers, the words name the
+    session seconds of those (`spans`, of each file)."""
+    late = [(about, span) for about, span in zip(abouts, spans) if about["clock_method"] == "header"]
+    if not late:
+        return {"clock_method": str(abouts[0]["clock_method"]), "clock_reason": str(abouts[0]["clock_reason"])}
+    said = [("" if len(late) == len(abouts) else f"from {first:.1f} to {last:.1f} s: ") + str(about["clock_reason"])
+            for about, (first, last) in late]
+    return {"clock_method": "header", "clock_reason": "; ".join(dict.fromkeys(said))}
 
 
 def _runs(times: Sequence[float], part: slice, lost: Iterable[Sequence[float]]) -> Iterator[tuple[float, float]]:
@@ -277,11 +305,13 @@ _SIGNAL_COLUMNS = (
     ("group", "The probe's electrode group."),
     ("signal", "lfp or mua."),
     ("state", "Whether the file has it: " + "; ".join(f"{state}: {means}" for state, means in STATES.items()) + "."),
-    ("reason", "Why there is none, in words; or, with state partial, why a SpikeGLX file gave none, a gap whose why is "
-               "failed. Always empty with present."),
+    ("reason", "Why there is none, in words; or, with state partial, why a SpikeGLX file gave none. That is a gap whose "
+               "why is failed, unless what the file covers of the runs is shorter than one sampling period. Always empty "
+               "with present."),
     ("series", "The path of its ElectricalSeries, or empty."),
-    ("sampling_rate_hz", "Samples a second by the probe's own clock; NaN for none. Each sample's time is in the series' "
-                         "timestamps, and they jump at a gap."),
+    ("sampling_rate_hz", "Samples a second by the probe's own clock, as the first of its SpikeGLX files states it; NaN for "
+                         "none. It is nominal: the rates of the probe's files may differ by a few millionths, and what "
+                         "holds is each sample's time in the series' timestamps, which jump at a gap."),
     ("edge_ms", _EDGES + " NaN for none."),
     ("early_ms", "How long before a sudden step a tenth of its height is reached, in ms, and no more than that. " + _ONSETS
      + " NaN for none."),
@@ -298,7 +328,8 @@ _SIGNAL_COLUMNS = (
               "events'. Empty for no signal."),
     ("clock_method", "How they were worked out from the probe's own clock: " + "; ".join(
         f"{name}: {means}" for name, means in CLOCKS.values()) + ". Empty for no signal."),
-    ("clock_reason", "Why not by the wave, in words, with file_header; empty else."),
+    ("clock_reason", "Why not by the wave, in words, with file_header; empty else. Where only some of the probe's SpikeGLX "
+                     "files are timed so, it names from which session second to which."),
 )
 _GAP_COLUMNS = (
     ("group", "The probe's electrode group."),
@@ -417,7 +448,8 @@ def add_signals(nwb: NWBFile, probes: Iterable[dict], signals: Iterable[SignalPa
     identity = nwb.processing[IDENTITY_MODULE]
     for name, description, columns, found in (
             ("neural_signals", "The LFP and the MUA of each of the file's probes: whether the file has it, how it was "
-                               "made, or why there is none. Without a row, the session recorded no probe.",
+                               "made, or why there is none. A signal is only there while the probe was at its group's "
+                               "insertion. Without a row, the session recorded no probe.",
              _SIGNAL_COLUMNS, listed),
             ("neural_signal_gaps", "Each stretch inside the file's runs in which a signal the file has holds no sample. No "
                                    "value was made up for it. The time between two of the file's runs is in no table: the "
