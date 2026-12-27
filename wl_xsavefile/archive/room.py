@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from sys import executable, path, stdin
 from typing import Any
@@ -37,10 +38,23 @@ def apart(function: Callable, *args) -> Any:
 
     The process is started afresh, so `function` is one that a module names, and it and `args` can be pickled. That takes
     as long as its module takes to import. `multiprocessing` is not used: it would run the caller's own script again."""
-    ended = subprocess.run(
-        [executable, "-c", f"from {__name__} import _answer; _answer()"], stdout=subprocess.PIPE,
-        input=pickle.dumps((function, args)), env={**os.environ, "PYTHONPATH": os.pathsep.join(path)})
-    fault, answer = pickle.loads(ended.stdout) if ended.stdout else (None, None)
+    with subprocess.Popen(
+            [executable, "-c", f"from {__name__} import _answer; _answer()"], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, env={**os.environ, "PYTHONPATH": os.pathsep.join(path)}) as ended:
+        try:
+            # Straight into the pipe, and by the protocol that copies no array: `args` may hold hours of eye samples.
+            pickle.dump((function, args), ended.stdin, protocol=5)
+            ended.stdin.flush()
+        except BrokenPipeError:
+            pass  # It has ended already, and says below how.
+        except BaseException:
+            ended.kill()
+            raise
+        finally:
+            with suppress(BrokenPipeError):
+                ended.stdin.close()
+        said = ended.stdout.read()
+    fault, answer = pickle.loads(said) if said else (None, None)
     if fault is not None:
         raise fault
     if ended.returncode:
