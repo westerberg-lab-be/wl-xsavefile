@@ -84,6 +84,8 @@ stretch without a value, from `start_s` up to but not including `stop_s`:
 - Any stretch inside a run that is longer than one sampling period and has no value meets a row, and no value is in a row.
 - Beside samples that were lost, values within `edge_ms` are left out too. So the loss itself starts and ends up to `edge_ms`
   inside its row.
+- A run can outlast the recording by a millisecond, and a probe with a slow clock ends some milliseconds before the NI card. So
+  a short `not_recorded` row at the end of the last run is common.
 - What has no value between it is one row. Of several causes, `why` is the first of `failed`, `between_segments`,
   `not_recorded` that is in it.
 
@@ -121,7 +123,8 @@ signal is its neighbours').
 - **`has_signal` is the question to ask**, not a comparison of `state` with words. A `partial` signal is read as any other.
 - **`SignalAbsent`** has `state` and `reason`: a state of the table, or `older_layout`, `no_probe` or `unknown_group`. It is no
   `ReadRefused`, since nothing is wrong with the file.
-- The frozen files are `docs/fixtures/nwb/v8/signals` and `signals-failed`. `expected.json` has a digest of every signal's samples.
+- The frozen files are `docs/fixtures/nwb/v8/signals` (all `present`, with lost samples and a restart) and `signals-failed`
+  (`insertion-1`'s LFP `partial` and its MUA `present`, `insertion-2`'s two `failed`). They have both clock methods. `expected.json` has a digest of every signal's samples.
 
 ## The listing, for wl.works
 
