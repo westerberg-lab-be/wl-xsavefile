@@ -9,11 +9,13 @@ import signal
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
 
 from wl_xsavefile.archive.room import apart, require_room
+from wl_xsavefile.processes import age_s
 
 GB = 10 ** 9
 
@@ -123,6 +125,42 @@ def test_large_arguments_are_not_copied_on_the_way(tmp_path):
     ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, cwd=tmp_path,
                            env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2])})
     assert ended.returncode == 0, ended.stderr
+
+
+def _long(said: str):
+    Path(said).write_text(str(os.getpid()))
+    time.sleep(60)
+
+
+@pytest.mark.parametrize("how", [signal.SIGTERM, signal.SIGKILL])
+def test_it_ends_with_the_process_that_asked(tmp_path, how):
+    """Told to stop, or killed: a signal of hours is not written on for nobody, and a restart does not wait for it."""
+    script = textwrap.dedent("""
+        import signal
+        from sys import argv, exit
+        from tests.archive.test_room import _long
+        from wl_xsavefile.archive.room import apart
+
+        signal.signal(signal.SIGTERM, lambda *_: exit("told to stop"))
+        apart(_long, argv[1])
+        """)
+    said = tmp_path / "pid"
+    caller = subprocess.Popen([sys.executable, "-c", script, str(said)],
+                              env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[2])})
+    try:
+        end = time.monotonic() + 60
+        while not (said.exists() and said.read_text()):
+            assert time.monotonic() < end and caller.poll() is None
+            time.sleep(0.05)
+        caller.send_signal(how)
+        assert caller.wait(timeout=30) == (1 if how == signal.SIGTERM else -signal.SIGKILL)
+        end = time.monotonic() + 30
+        while age_s(int(said.read_text())) is not None:
+            assert time.monotonic() < end, "it goes on"
+            time.sleep(0.05)
+    finally:
+        caller.kill()
+        caller.wait()
 
 
 def _killed(by, caller):

@@ -13,6 +13,7 @@ import pickle
 import shutil
 import signal
 import subprocess
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -37,23 +38,25 @@ def apart(function: Callable, *args) -> Any:
     otherwise is an OSError that names the signal.
 
     The process is started afresh, so `function` is one that a module names, and it and `args` can be pickled. That takes
-    as long as its module takes to import. `multiprocessing` is not used: it would run the caller's own script again."""
+    as long as its module takes to import. `multiprocessing` is not used: it would run the caller's own script again.
+
+    It ends with this one: at once where this one is told to stop, and where this one is killed, by the pipe that then
+    closes."""
     with subprocess.Popen(
             [executable, "-c", f"from {__name__} import _answer; _answer()"], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, env={**os.environ, "PYTHONPATH": os.pathsep.join(path)}) as ended:
         try:
             # Straight into the pipe, and by the protocol that copies no array: `args` may hold hours of eye samples.
-            pickle.dump((function, args), ended.stdin, protocol=5)
-            ended.stdin.flush()
-        except BrokenPipeError:
-            pass  # It has ended already, and says below how.
+            with suppress(BrokenPipeError):  # It has ended already, and says below how.
+                pickle.dump((function, args), ended.stdin, protocol=5)
+                ended.stdin.flush()
+            said = ended.stdout.read()
         except BaseException:
             ended.kill()
             raise
         finally:
             with suppress(BrokenPipeError):
                 ended.stdin.close()
-        said = ended.stdout.read()
     fault, answer = pickle.loads(said) if said else (None, None)
     if fault is not None:
         raise fault
@@ -63,11 +66,18 @@ def apart(function: Callable, *args) -> Any:
     return answer
 
 
+def _end_with_the_caller() -> None:
+    """Nothing more comes in, so the pipe ends when the caller does, or when it has the answer: hence no error."""
+    os.read(stdin.fileno(), 1)
+    os._exit(0)
+
+
 def _answer() -> None:
     """The other process: what it is to do comes in, and what came of it goes out, by the pipes `apart` holds."""
     out = os.dup(1)
     os.dup2(2, 1)  # What the function prints is not its answer.
     function, args = pickle.load(stdin.buffer)
+    threading.Thread(target=_end_with_the_caller, daemon=True).start()
     try:
         said = (None, function(*args))
     except Exception as error:  # noqa: BLE001 -- whatever it is, it is raised in the other process
