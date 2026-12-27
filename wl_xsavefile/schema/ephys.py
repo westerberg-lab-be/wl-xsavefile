@@ -28,7 +28,7 @@ import numpy as np
 
 from wl_xsavefile.ephys import geometry
 from wl_xsavefile.ephys.params import MODELS, built, checked
-from wl_xsavefile.schema import DEFAULT_PREFIX, core, paramset, pipeline, request
+from wl_xsavefile.schema import DEFAULT_PREFIX, core, paramset, pipeline, request, timebase
 from wl_xsavefile.timebase.sync_wave import ClockMap
 
 if TYPE_CHECKING:
@@ -447,7 +447,6 @@ def probe_session_s(key: dict, sample: np.ndarray) -> np.ndarray:
 
     Two maps in turn: the probe's to the NI card's clock, then the segment's from there to session time
     (`core.Segment.offset_s` and `timebase.SystemTimebase`'s rate)."""
-    from wl_xsavefile.schema import timebase
     from wl_xsavefile.timebase.segments import rate_fit_from_row
 
     rate_hz = (ProbeClock & _clock_key(key)).fetch1("sample_rate_hz")
@@ -724,14 +723,16 @@ class Signal(dj.Computed):
     # Freeing the session's scratch copy takes the files and these rows
     # along, and they are made again when it is back.
     #
-    # The clock is referred to because every time in the file is by it: made
-    # again, it takes the signal along.
+    # The two clocks, the probe's and the system's, are referred to because
+    # every time in the file is by them: made again, each takes the signal
+    # along.
     -> Preprocessing
     -> paramset.ParamSet.proj(signal_type='paramset_type', signal_idx='paramset_idx')
     ---
     kind             : enum('lfp','mua')
     problem = ''     : varchar(255)    # why there is no signal, cut to fit; the columns below are then null
     -> [nullable] ProbeClock
+    -> timebase.SystemTimebase
     path = null      : varchar(512)    # in the folder of the session's signals
     digest = null    : char(64)        # the file's blake3
     n_bytes = null   : bigint unsigned # and its size
@@ -756,22 +757,20 @@ class Signal(dj.Computed):
     @property
     def key_source(self):
         """Each row of `Preprocessing` that holds and has no signal yet, by the lab's parameters for its signal, once
-        its probe's clock is there."""
+        its probe's clock and its system's are there."""
         # Each insertion with the stream of its probe in each segment, where that has its clock.
         clocked = ((ProbeInsertion.proj(serial="probe_serial") * ProbeCensus.Probe.proj(recorded="probe_serial"))
                    & "serial = recorded" & ProbeClock.proj()).proj()
         lab = _default_sets(_BAND_OF_SIGNAL).proj(signal_type="paramset_type", signal_idx="paramset_idx")
-        return (((_holding() - Signal.proj(by="signal_idx", of="signal_type")) & [clocked.proj(at="stream"),
-                                                                                  "`system` != 'spikeglx'"])
-                * lab) & [f"paramset_type = '{_PREPROCESSING_TYPE[band]}' AND signal_type = '{kind}'"
-                          for kind, band in _BAND_OF_SIGNAL.items()]
+        owed = _holding() - Signal.proj(by="signal_idx", of="signal_type")
+        timed = owed & [clocked.proj(at="stream"), "`system` != 'spikeglx'"] & timebase.SystemTimebase.proj()
+        return (timed * lab) & [f"paramset_type = '{_PREPROCESSING_TYPE[band]}' AND signal_type = '{kind}'"
+                                for kind, band in _BAND_OF_SIGNAL.items()]
 
     # Three-part make, as `Preprocessing`'s and for its reason.
 
     def make_fetch(self, key: dict) -> tuple:
         """What `Preprocessing` read and what it found; the signal's parameters; and the clocks."""
-        from wl_xsavefile.schema import timebase
-
         looked = {k: key[k] for k in Preprocessing.primary_key}
         session_dir, stream, _electrodes, sites, filters = Preprocessing().make_fetch(looked)
         below = (Preprocessing & looked).fetch1("problem")
@@ -1354,5 +1353,6 @@ def activate(prefix: str = DEFAULT_PREFIX) -> None:
     core.activate(prefix=prefix)
     paramset.activate(prefix=prefix)
     request.activate(prefix=prefix)
+    timebase.activate(prefix=prefix)
     if not schema.is_activated():
         schema.activate(f"{prefix}ephys", create_tables=True)

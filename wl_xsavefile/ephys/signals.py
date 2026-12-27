@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
+from wl_xsavefile.ephys.chain import butterworth
 from wl_xsavefile.ephys.params import LfpParams, MuaParams
 
 if TYPE_CHECKING:
@@ -37,7 +38,7 @@ _MARGIN_PERIODS = 10
 _PIECE_VALUES = 12_000_000
 #: Channels filtered together, which keeps the 64-bit copy small.
 _TOGETHER = 32
-#: Two ways of cutting the work into pieces differ by up to 0.005 uV in the MUA, through the median and the margins of
+#: Two ways of cutting the work into pieces differ by up to 0.008 uV in the MUA, through the median and the margins of
 #: the chain (`ephys/chain.py`), and its noise is of the order of 1 uV. A finer step would tell nothing more.
 _FINEST_UV = 0.02
 _WORKERS = min(4, os.cpu_count() or 1)
@@ -118,6 +119,13 @@ def pieces(recording: BaseRecording, kind: Kind, params: LfpParams | MuaParams, 
         finally:
             for _part, made in waiting:
                 made.cancel()
+
+
+def steps(rate_hz: float, kind: Kind, params: LfpParams | MuaParams) -> list[dict]:
+    """What `pieces` does to a recording at `rate_hz`, in its order, as `chain.steps` tells of what came before."""
+    lowpass = butterworth("lowpass", LOWPASS_ORDER, params.lfp_lowpass_hz if kind == "lfp" else params.mua_lowpass_hz)
+    made = [] if kind == "lfp" else [butterworth("bandpass", BAND_ORDER, *params.mua_band_hz), {"kind": "rectify"}]
+    return [*made, lowpass, {"kind": "keep_one_in", "n": _every(rate_hz, kind, params)}]
 
 
 def step_uv(peak_uv: float) -> float:

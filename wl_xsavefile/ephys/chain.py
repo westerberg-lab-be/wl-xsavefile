@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 _SHIFT_MARGIN_AP, _SHIFT_MARGIN_LF = 3000, 5000
 #: How far a stretch that bad channels are looked for in stays from a gap, whose step the filters spread.
 _CLEAR_OF_A_GAP_S = 0.02
+_HIGHPASS_ORDER = 5
 #: Periods of the high-pass read on each side to filter it. SpikeInterface takes 5.
 _HIGHPASS_MARGIN_PERIODS = 10
 #: A channel that moves by less than this (uV) over a stretch is flat: no converter has a step as small.
@@ -205,6 +206,25 @@ def filtered(recording: BaseRecording, params: PreprocessingApParams | Preproces
     return made
 
 
+def steps(params: PreprocessingApParams | PreprocessingLfParams, aligned: bool, interpolated: list[int]) -> list[dict]:
+    """What `filtered` does to a recording, in its order, for whoever reads the file. `aligned`: the recording says when
+    its channels are sampled. `interpolated`: the electrodes that are made of their neighbours."""
+    made = [{"kind": "align"}] if aligned else []
+    if isinstance(params, PreprocessingApParams):
+        made.append(butterworth("highpass", _HIGHPASS_ORDER, params.highpass_hz))
+    if interpolated:
+        made.append({"kind": "interpolate", "electrodes": interpolated})
+    if params.reference_mode != "none":
+        made.append({"kind": "reference", "mode": params.reference_mode})
+    return made
+
+
+def butterworth(kind: str, order: int, *corners_hz: float) -> dict:
+    """One filter as a file tells of it. `order` is that of one pass of the two."""
+    return {"kind": kind, "family": "butterworth", "order": order, "both_ways": True,
+            "corners_hz": [float(hz) for hz in corners_hz]}
+
+
 def _conditioned(recording: BaseRecording, params: PreprocessingApParams | PreprocessingLfParams) -> BaseRecording:
     """The steps before the bad channels are looked for: aligned and, for the AP chain, high-passed.
 
@@ -218,7 +238,8 @@ def _conditioned(recording: BaseRecording, params: PreprocessingApParams | Prepr
         margin = _SHIFT_MARGIN_AP if ap else _SHIFT_MARGIN_LF
         made = phase_shift(made, margin_ms=margin / recording.get_sampling_frequency() * 1000)
     if ap:
-        made = highpass_filter(made, freq_min=params.highpass_hz,
+        made = highpass_filter(made, freq_min=params.highpass_hz, ftype="butter", filter_order=_HIGHPASS_ORDER,
+                               direction="forward-backward",
                                margin_ms=_HIGHPASS_MARGIN_PERIODS / params.highpass_hz * 1000)
     return made
 

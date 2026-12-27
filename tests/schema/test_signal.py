@@ -181,13 +181,26 @@ def test_every_probe_has_both_signals_after_the_pass_that_placed_it(sessions):
         with ephys.open_signal(row) as signal:
             assert len(signal) == row["n_samples"]
             assert signal.attrs["scale_uv"] == row["scale_uv"] and signal.attrs["edge_ms"] == row["edge_ms"]
-            assert signal.attrs["rate_hz"] == row["rate_hz"] and signal.attrs["clock_method"] == "wave"
+            assert signal.attrs["rate_hz"] == row["rate_hz"]
+            assert signal.attrs["source_rate_hz"] == {"lfp": 2500.0, "mua": 30_000.0}[row["kind"]]
+            assert (signal.attrs["clock_method"], signal.attrs["clock_reason"]) == ("wave", "")
             assert signal.attrs["software"] == f"SpikeInterface {spikeinterface.__version__}"
             assert sorted(signal.electrodes) == _on(range(N))
             said = json.loads(signal.attrs["parameters"])
             assert said["reference_mode"] == ("none" if row["kind"] == "lfp" else "global_cmr")
             assert (f"{row['kind']}_rate_hz") in said
     assert _files(key) == sorted(ephys.signal_path(row) for row in rows)
+
+
+def test_a_file_whose_clock_is_by_the_headers_alone_says_so_and_why(sessions):
+    """No wave is on that probe, so its times may be a third of a second out after 8 hours."""
+    from wl_xsavefile.schema import ephys
+
+    for row in _made(sessions["one"][0]):
+        clock = (ephys.ProbeClock & {name: row[name] for name in ephys.ProbeClock.primary_key}).fetch1()
+        assert clock["method"] == "header" and clock["reason"]
+        with ephys.open_signal(row) as signal:
+            assert (signal.attrs["clock_method"], signal.attrs["clock_reason"]) == ("header", clock["reason"])
 
 
 def test_the_files_are_beside_the_sessions_folder_and_not_in_it(sessions):
@@ -257,8 +270,12 @@ def test_the_values_are_those_of_the_filtered_recording(sessions):
         kept = plan(recording.get_num_samples(), recording.get_sampling_frequency(), row["kind"], SignalParams(),
                     np.empty((0, 2)))
         expected = np.concatenate([uv for _part, uv in pieces(recording, row["kind"], SignalParams(), kept)])
+        # At the file's two ends the signal is made as if the first and the last value had stood (`gaps.held`).
+        clear = slice(np.searchsorted(kept.sample, 0.05 * recording.get_sampling_frequency()), -50)
         with ephys.open_signal(row) as signal:
-            np.testing.assert_allclose(signal.read(slice(None), slice(None)), expected, atol=0.51 * row["scale_uv"])
+            # Within one step, of which rounding is half. How a recording is cut for the filters moves the MUA by up to
+            # 0.008 uV, and this one ends in a cliff, of which a little is left 50 ms away.
+            np.testing.assert_allclose(signal.read(slice(None), clear), expected[clear], atol=row["scale_uv"])
             assert signal.electrodes.tolist() == recording.get_property("electrode").tolist()
 
 
@@ -487,6 +504,31 @@ def test_a_clock_made_again_has_the_signals_made_again(one):
     assert len(_rows(one)) == 2
 
 
+def test_a_systems_clock_made_again_has_the_signals_made_again(one, prefix):
+    """Every session time in the file is by it too, after the probe's own."""
+    from wl_xsavefile.schema import ephys, timebase
+
+    before = _made(one)
+    held = timebase.SystemTimebase & one & {"system": "spikeglx"}
+    row = held.fetch1()
+    copies = (timebase.SystemTimebase.Copy & row).to_dicts()
+    held.delete(prompt=False)
+    try:
+        assert _rows(one) == []
+        # Without it they wait, are waited for, and are no job that failed.
+        _pass_of(ephys.Signal, one)
+        assert _rows(one) == [] and ephys.signals_waiting(one) == (0, 2)
+    finally:
+        timebase.SystemTimebase.insert1(row, allow_direct_insert=True)
+        timebase.SystemTimebase.Copy.insert(copies, allow_direct_insert=True)
+    _pass_of(ephys.Signal, one)
+    assert [row["digest"] for row in _rows(one)] == [row["digest"] for row in before]
+
+
+def _pass_of(table, key) -> None:
+    table.populate(key, reserve_jobs=True)
+
+
 def test_two_probes_corrected_for_each_other_have_their_signals_made_again(sessions, prefix):
     from wl_xsavefile.schema import ephys
 
@@ -595,6 +637,9 @@ def test_the_daily_report_names_a_signal_that_cannot_be_made_and_only_for_its_ow
         (line,) = lines()
         assert "LFP" in line and "nothing is left" in line and "insertion 1" in line and row["segment_id"] in line
         assert lines(now + datetime.timedelta(days=7)) == []
+        # Of filters that hold no longer it says nothing: nobody uses that signal.
+        ephys.choose_preprocessing(_segment(one), "lf", {"labels": {7: "dead"}})
+        assert lines() == []
     finally:
         ephys.Signal.update1({**_where(row), "problem": ""})
 

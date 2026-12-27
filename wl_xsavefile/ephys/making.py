@@ -5,15 +5,18 @@ No table is read here. `schema/ephys.py` gives what the database says of the pro
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from wl_xsavefile import __version__
+from wl_xsavefile.ephys import chain, signals
 from wl_xsavefile.ephys.chain import Labels, filtered
-from wl_xsavefile.ephys.gaps import bridged, filled, shortest
+from wl_xsavefile.ephys.gaps import bridged, filled, held, shortest
 from wl_xsavefile.ephys.params import LfpParams, MuaParams, PreprocessingApParams, PreprocessingLfParams
 from wl_xsavefile.ephys.preprocessing import FAULTS, open_segment, words_of
 from wl_xsavefile.ephys.reader import LfFileGone
@@ -27,6 +30,10 @@ if TYPE_CHECKING:
 
 #: The band of the recording each signal is made of.
 BAND_OF: dict[Kind, str] = {"lfp": "lf", "mua": "ap"}
+
+#: Samples that stand for what came before a file and after it (`gaps.held`). More than every filter reads beyond a
+#: piece by the lab's parameters: 6500 for the LFP of a wide band, 4750 for the MUA. No more than that is read of them.
+_HELD = 10_000
 
 
 @dataclass(frozen=True)
@@ -69,20 +76,26 @@ def make(run: Path, system: str, stream: str | None, sites: Iterable[dict],
     try:
         raw = open_segment(run, system, stream, BAND_OF[kind], sites)
         gaps = filled(raw, shortest(raw.get_num_channels()))
-        recording = filtered(bridged(raw, gaps), filters, _labels(raw, channels))
+        labels = _labels(raw, channels)
+        recording = filtered(held(bridged(raw, gaps), _HELD), filters, labels)
     except FAULTS as exc:
         problem = words_of(exc, run, system, stream, "the signal was made")
         if isinstance(exc, LfFileGone) or not all(path.is_file() for path in _samples(run, stream, kind)):
             raise FileNotFoundError(problem) from exc
         return problem, None
     rate_hz = recording.get_sampling_frequency()
-    kept = plan(recording.get_num_samples(), rate_hz, kind, params, gaps)
+    kept = plan(raw.get_num_samples(), rate_hz, kind, params, gaps)
     if not len(kept.sample):
         return "no sample is clear of what the probe missed", None
-    digest = write(path, pieces(recording, kind, params, kept), kept, lambda sample: times.session_s(sample / rate_hz),
-                   recording.get_property("electrode"),
+    electrodes = recording.get_property("electrode")
+    made_of = [*chain.steps(filters, raw.get_property("inter_sample_shift") is not None,
+                            electrodes[labels.interpolated].tolist()), *signals.steps(rate_hz, kind, params)]
+    of_held = replace(kept, sample=kept.sample + _HELD)
+    digest = write(path, pieces(recording, kind, params, of_held), kept, lambda sample: times.session_s(sample / rate_hz),
+                   electrodes,
                    {"kind": kind, "rate_hz": kept_rate_hz(rate_hz, kind, params), "source_rate_hz": rate_hz,
-                    "early_ms": early_ms(kind, params), **about})
+                    "early_ms": early_ms(kind, params), "filters": json.dumps(made_of),
+                    "reference": filters.reference_mode, "version": __version__, **about})
     with open_signal(path) as signal:
         said = signal.attrs
         return "", Made(digest, path.stat().st_size, float(said["rate_hz"]), len(signal), float(said["scale_uv"]),

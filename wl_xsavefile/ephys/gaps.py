@@ -95,3 +95,31 @@ def bridged(recording: BaseRecording, gaps: np.ndarray) -> BaseRecording:
                 self.add_recording_segment(Segment(segment))
 
     return Bridged(recording)
+
+
+def held(recording: BaseRecording, n: int) -> BaseRecording:
+    """`recording` with `n` samples more before its first and after its last, which hold the values of those two on each
+    channel. Its sample 0 is the `n`th of what comes back.
+
+    **For the filters alone**, as `bridged`, and for the same reason: outside a file they find noughts."""
+    from spikeinterface.preprocessing.basepreprocessor import BasePreprocessor, BasePreprocessorSegment
+
+    class Segment(BasePreprocessorSegment):
+        def get_num_samples(self) -> int:
+            return self.parent_recording_segment.get_num_samples() + 2 * n
+
+        def get_traces(self, start_frame: int, end_frame: int, channel_indices) -> np.ndarray:
+            parent = self.parent_recording_segment
+            last = parent.get_num_samples() - 1
+            # What is asked for may lie wholly outside: then the one end's value is read.
+            first, stop = (min(max(at - n, 0), last) for at in (start_frame, end_frame - 1))
+            traces = parent.get_traces(first, stop + 1, channel_indices)
+            return traces[np.clip(np.arange(start_frame, end_frame) - n, 0, last) - first]
+
+    class Held(BasePreprocessor):
+        def __init__(self, parent):
+            BasePreprocessor.__init__(self, parent)
+            for segment in parent.segments:
+                self.add_recording_segment(Segment(segment))
+
+    return Held(recording)
