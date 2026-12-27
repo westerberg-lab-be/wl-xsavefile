@@ -746,6 +746,8 @@ def test_the_daily_report_names_every_job_that_failed(sessions, prefix, tmp_path
 
     try:
         with _standing(planted):
+            # Every one is shown, however many other files' tests have left standing in this database.
+            monkeypatch.setattr(report, "_FAILED_SHOWN", 10_000)
             heading, *lines = section()
             clock, = [line for line in lines if "SessionClock" in line]
             timing, = [line for line in lines if "TimingProvenance" in line]
