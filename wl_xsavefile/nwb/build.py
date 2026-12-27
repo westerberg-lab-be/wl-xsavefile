@@ -7,20 +7,11 @@ import dataclasses
 import datetime
 from pathlib import Path
 
+from wl_xsavefile.nwb.assemble import write_file
 from wl_xsavefile.nwb.checksums import dataset_checksums
 from wl_xsavefile.nwb.describe import describe
-from wl_xsavefile.nwb.eye import add_eye_series, add_eye_tables, add_xeyes_tables
-from wl_xsavefile.nwb.eye_events import add_agreement, add_detections, add_sources
 from wl_xsavefile.nwb.gather import Refused, gather, readiness
-from wl_xsavefile.nwb.identity import add_file_identity, identity_row
-from wl_xsavefile.nwb.intervals import add_blocks, add_conditions, add_runs, add_task_events, add_trials
-from wl_xsavefile.nwb.probes import add_probes
-from wl_xsavefile.nwb.rig_record import add_rig_record, add_rig_tables
-from wl_xsavefile.nwb.session import new_file
-from wl_xsavefile.nwb.signals import add_signals
-from wl_xsavefile.nwb.timebase import add_timebase
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
-from wl_xsavefile.nwb.write import write_atomically
 
 
 @dataclasses.dataclass
@@ -66,30 +57,6 @@ def build(activation_key: dict, nwb_root: Path) -> BuildResult:
         data = gather(activation_key)
     except Refused as refusal:
         return BuildResult(status="refused", reason=str(refusal))
-    nwb = new_file(data.session)
-    add_runs(nwb, data.runs, data.systems)
-    add_blocks(nwb, data.blocks)
-    add_trials(nwb, data.trials, data.systems)
-    add_conditions(nwb, data.conditions)
-    add_task_events(nwb, data.events)
-    add_file_identity(nwb, identity_row(data))
-    add_timebase(nwb, **data.timebase)
-    add_probes(nwb, data.probes, data.signals)
-    add_signals(nwb, data.probes, data.signals)
-    if data.rig_record is not None:
-        add_rig_record(nwb, data.rig_record)
-    add_rig_tables(nwb, data.rig_tables)
-    if data.eye is not None:
-        xeyes = data.eye.get("xeyes")
-        add_eye_series(nwb, data.eye["times"], data.eye["gaze"], data.eye["pupil"], data.eye["system"],
-                       coarse=None if xeyes is None else xeyes["coarse"])
-        add_eye_tables(nwb, data.eye["calibration"], data.eye["validity"], data.eye["repairs"])
-        if xeyes is not None:
-            add_xeyes_tables(nwb, data.eye["times"], xeyes["marks"], xeyes["calibration_coarse"],
-                             xeyes["validity_coarse"], xeyes["pieces"])
-        add_detections(nwb, data.eye["detections"])
-        add_sources(nwb, data.eye["sources"])
-        add_agreement(nwb, data.eye["agreement"])
     path = nwb_path(nwb_root, data.session["subject"]["subject_id"], data.session["session_id"],
                     data.session["identifier"])
     other = _recorded_for_another(activation_key, path)
@@ -98,7 +65,7 @@ def build(activation_key: dict, nwb_root: Path) -> BuildResult:
         # review's C1, second line): one subject's two rigs can number the
         # same day's sessions alike.
         return BuildResult(status="refused", reason=f"{path} is already recorded for {other}")
-    write_atomically(nwb, path)
+    write_file(data, path)
     findings = inspect_file(path)
     status = "invalid" if n_critical(findings) else "written"
     checksums = dataset_checksums(path)

@@ -128,7 +128,7 @@ def test_what_the_session_says_of_each_signal(path):
     assert info.series == "/processing/ecephys/LFP/insertion-2"
     assert (info.sampling_rate_hz, info.edge_ms, info.early_ms, info.reference) == (500, 6.0, 1.13, "none")
     assert (info.clock, info.clock_method, info.clock_reason) == ("session", "file_header", "no wave")
-    assert info.filters[-1]["kind"] == "downsample"
+    assert info.filters[-1] == {"kind": "keep_one_in", "n": 5}
     assert info.n_samples == len(read_signal(path, "insertion-2", "lfp").times)
     assert info.electrodes["electrode"].tolist() == ON["P1"]
     assert info.electrodes["lfp_label"].tolist() == ["outside_brain", "dead", "good", "good"]

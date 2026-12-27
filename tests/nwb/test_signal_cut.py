@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
 
 import numpy as np
 import pytest
 
 from tests.nwb.signal_files import found
 from wl_xsavefile.ephys.signal_file import Damaged, open_signal
-from wl_xsavefile.nwb.signals import GAPS, STATES, Found, cut, filter_steps, join, safe_words
+from wl_xsavefile.ephys.signals import BAND_ORDER, LOWPASS_ORDER
+from wl_xsavefile.nwb.signals import GAPS, STATES, Found, cut, filtering_words, join, safe_words
 from wl_xsavefile.nwb.trim import BlockSet
 
 ON = [385, 3, 386, 1]  # the electrode of each column, in no order
@@ -196,25 +196,36 @@ def test_a_file_that_is_not_the_one_written_stops_the_build(tmp_path):
 # -- words ------------------------------------------------------------------------------------------------------------
 
 
-def test_the_filters_are_those_of_the_code():
-    """SpikeInterface's own order among them, which no parameter states."""
-    from wl_xsavefile.ephys import signals
-    from wl_xsavefile.ephys.params import checked
+def test_the_filters_are_what_the_files_say_and_name_every_channel_made_of_its_neighbours(tmp_path):
+    good = {electrode: ("good", False) for electrode in ON}
+    segments = [found(tmp_path, "mua", ON, 0, 3),
+                found(tmp_path, "mua", ON, 4, 6, name="b", labels={**good, 386: ("dead", True)}),
+                found(tmp_path, "mua", ON, 7, 9, name="c", labels={**good, 3: ("dead", True), 386: ("dead", True)})]
+    part = join("mua", "P", segments, _blocks((0, 9)), ON)
+    butterworth = {"family": "butterworth", "both_ways": True}
+    assert part.filters == (
+        {"kind": "align"}, {"kind": "highpass", "order": 5, "corners_hz": [300.0], **butterworth},
+        {"kind": "interpolate", "electrodes": [3, 386]}, {"kind": "reference", "mode": "global_cmr"},
+        {"kind": "bandpass", "order": BAND_ORDER, "corners_hz": [500.0, 5000.0], **butterworth}, {"kind": "rectify"},
+        {"kind": "lowpass", "order": LOWPASS_ORDER, "corners_hz": [400.0], **butterworth},
+        {"kind": "keep_one_in", "n": 30})
+    assert part.reference == "global_cmr"
+    # The segments that give no sample have no say.
+    assert "interpolate" not in [step["kind"] for step in join("mua", "P", segments, _blocks((0, 3)), ON).filters]
 
-    lfp = filter_steps("lfp", {**checked("preprocessing_lf", {}), **checked("lfp", {})}, "wave")
-    mua = filter_steps("mua", {**checked("preprocessing_ap", {}), **checked("mua", {})}, "header")
-    butterworth = {"design": "butterworth", "both_ways": True}
-    assert lfp == ({"kind": "align_channels"}, {"kind": "interpolate_bad_channels"},
-                   {"kind": "low_pass", "order": signals.LOWPASS_ORDER, "corners_hz": [200.0], **butterworth},
-                   {"kind": "downsample"})
-    assert mua == ({"kind": "align_channels"}, {"kind": "high_pass", "order": 5, "corners_hz": [300.0], **butterworth},
-                   {"kind": "interpolate_bad_channels"}, {"kind": "common_median_reference"},
-                   {"kind": "band_pass", "order": signals.BAND_ORDER, "corners_hz": [500.0, 5000.0], **butterworth},
-                   {"kind": "rectify"},
-                   {"kind": "low_pass", "order": signals.LOWPASS_ORDER, "corners_hz": [400.0], **butterworth},
-                   {"kind": "downsample"})
-    json.dumps([lfp, mua])
-    assert filter_steps("lfp", {"reference_mode": "none", "lfp_lowpass_hz": 1}, "rhs")[0]["kind"] != "align_channels"
+
+def test_the_filters_in_words():
+    """Each kind of step that a signal file says of itself has its words."""
+    from wl_xsavefile.ephys import chain, signals
+    from wl_xsavefile.ephys.params import MODELS
+
+    ap, mua = (MODELS[name].model_validate({}) for name in ("preprocessing_ap", "mua"))
+    steps = [*chain.steps(ap, True, [3, 386]), *signals.steps(30_000.0, "mua", mua)]
+    assert filtering_words(steps) == (
+        f"the channels aligned in time, highpass 300 Hz (Butterworth, order 5, forward and backward), 2 bad channel(s) "
+        f"interpolated, the median of the probe's usable channels taken from each, bandpass 500-5000 Hz (Butterworth, "
+        f"order {BAND_ORDER}, forward and backward), rectified, lowpass 400 Hz (Butterworth, order {LOWPASS_ORDER}, "
+        "forward and backward), one sample in 30 kept")
 
 
 @pytest.mark.parametrize("words, safe", [

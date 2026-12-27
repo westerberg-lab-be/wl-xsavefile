@@ -10,7 +10,6 @@ a time: a probe's eight hours are gigabytes."""
 
 from __future__ import annotations
 
-import inspect
 import json
 import re
 from bisect import bisect_left
@@ -25,7 +24,6 @@ from pynwb import NWBFile
 from pynwb.core import DynamicTable
 from pynwb.ecephys import LFP, ElectricalSeries
 
-from wl_xsavefile.ephys.signals import BAND_ORDER, LOWPASS_ORDER
 from wl_xsavefile.nwb.columns import column
 from wl_xsavefile.nwb.layout import IDENTITY_MODULE
 from wl_xsavefile.nwb.probes import group_name
@@ -95,16 +93,10 @@ class SignalPart:
     edge_ms: float | None = None
     early_ms: float | None = None
     filters: tuple[dict, ...] = ()
+    reference: str = ""
     clock_method: str = ""
     clock_reason: str = ""
     labels: Mapping[int, tuple[str, bool]] = field(default_factory=dict)
-
-    @property
-    def reference(self) -> str:
-        """What was taken from every channel: `common_median` or `none`, and empty without a signal."""
-        if self.state != "present":
-            return ""
-        return "common_median" if any(step["kind"] == "common_median_reference" for step in self.filters) else "none"
 
 
 def cut(times: Sequence[float], blocks: BlockSet) -> list[slice]:
@@ -158,9 +150,9 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
         return SignalPart(kind, probe, "sites_differ", "the probe's sites are not in this file's electrode table")
     if any(before[1] >= after[0] for before, after in zip(spans, spans[1:])):
         return SignalPart(kind, probe, "failed", "two of its SpikeGLX files overlap in session time")
-    steps = [filter_steps(kind, json.loads(about["parameters"]), about["clock_method"]) for about in abouts]
+    filters = _filters(abouts)
     rates = {float(about["rate_hz"]) for about in abouts}
-    if any(step != steps[0] for step in steps) or len(rates) > 1:
+    if filters is None or len(rates) > 1:
         return SignalPart(kind, probe, "failed", "its SpikeGLX files were not all filtered alike")
     gaps += _unrecorded(found, blocks)
     # A probe is as well timed as the worst of its files.
@@ -170,7 +162,8 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
         scale_uv=max(piece.scale_uv for piece in pieces),
         n_samples=sum(piece.part.stop - piece.part.start for piece in pieces), rate_hz=rates.pop(),
         edge_ms=max(float(about["edge_ms"]) for about in abouts),
-        early_ms=max(float(about["early_ms"]) for about in abouts), filters=steps[0],
+        early_ms=max(float(about["early_ms"]) for about in abouts), filters=filters,
+        reference=str(abouts[0]["reference"]),
         clock_method=str(worst[0]["clock_method"]),
         clock_reason="; ".join(dict.fromkeys(str(about["clock_reason"]) for about in worst if about["clock_reason"])),
         labels=_labels(electrodes, used))
@@ -190,31 +183,17 @@ def _labels(electrodes: Iterable[int], used: Sequence[Found]) -> dict[int, tuple
                         any(one.labels[electrode][1] for one in used)) for electrode in electrodes}
 
 
-def filter_steps(kind: str, parameters: Mapping, clock_method: str) -> tuple[dict, ...]:
-    """What was done to the recording to make the signal, in order, from the parameters its file states. A filter has its
-    `design`, the `order` of one pass, its `corners_hz`, and `both_ways`: forward and backward, which delays nothing."""
-    def a_filter(kind: str, order: int, *corners_hz: float) -> dict:
-        return {"kind": kind, "design": "butterworth", "order": order, "corners_hz": [float(hz) for hz in corners_hz],
-                "both_ways": True}
-
-    # An Intan's channels are not aligned: its recording does not say when each was read.
-    steps = [{"kind": "align_channels"}] if clock_method in ("wave", "header") else []
-    if kind == "mua":
-        steps.append(a_filter("high_pass", _highpass_order(), parameters["highpass_hz"]))
-    steps.append({"kind": "interpolate_bad_channels"})
-    if parameters["reference_mode"] == "global_cmr":
-        steps.append({"kind": "common_median_reference"})
-    if kind == "mua":
-        steps += [a_filter("band_pass", BAND_ORDER, *parameters["mua_band_hz"]), {"kind": "rectify"}]
-    steps += [a_filter("low_pass", LOWPASS_ORDER, parameters[f"{kind}_lowpass_hz"]), {"kind": "downsample"}]
-    return tuple(steps)
-
-
-def _highpass_order() -> int:
-    """SpikeInterface's own, which `ephys/chain.py` leaves as it is."""
-    from spikeinterface.preprocessing.filter import FilterRecording
-
-    return inspect.signature(FilterRecording.__init__).parameters["filter_order"].default
+def _filters(abouts: Sequence[Mapping]) -> tuple[dict, ...] | None:
+    """What was done to all of a probe's files, as each says it (`ephys/chain.py::steps`, `ephys/signals.py::steps`), or
+    None if it was not the same. Which channels were made of their neighbours may differ: all of them are named."""
+    said = [json.loads(about["filters"]) for about in abouts]
+    if any([step for step in steps if step["kind"] != "interpolate"]
+           != [step for step in said[0] if step["kind"] != "interpolate"] for steps in said):
+        return None
+    made = {electrode for steps in said for step in steps if step["kind"] == "interpolate"
+            for electrode in step["electrodes"]}
+    fullest = max(said, key=len)
+    return tuple({**step, "electrodes": sorted(made)} if step["kind"] == "interpolate" else step for step in fullest)
 
 
 #: From a folder at the root, or a drive of Windows, up to the last name. A name with a space in it is taken along.
@@ -245,7 +224,7 @@ _MADE = {
 }
 _ONSETS = ("The filters run forward and backward, so they delay nothing, and they spread a sudden change backward as well "
            "as forward: an onset finer than early_ms needs the spikes or the raw data.")
-_EDGES = ("Within edge_ms of where a recording starts or ends, a value is not to be trusted. Beside samples that were "
+_EDGES = ("Within edge_ms of where a SpikeGLX file starts or ends, a value is not to be trusted. Beside samples that were "
           "lost, values that near are left out.")
 
 _SIGNAL_COLUMNS = (
@@ -259,10 +238,14 @@ _SIGNAL_COLUMNS = (
                          "timestamps, and they jump at a gap."),
     ("edge_ms", _EDGES + " NaN for none."),
     ("early_ms", "How long before a sudden step a tenth of its height is reached, in ms. " + _ONSETS + " NaN for none."),
-    ("filters", "What was done to the recording, in order, as a JSON list: each step's kind; and of a filter its design, "
-                "the order of one pass, corners_hz, and both_ways (run forward and backward, so without delay). "
-                "downsample keeps one sample in n, to sampling_rate_hz, and is no filter. Empty for none."),
-    ("reference", "common_median: the median over the probe's usable channels was taken from each. none: nothing was. "
+    ("filters", "What was done to the recording, in order, as a JSON list of steps. Each has its kind. align: the "
+                "channels, which are sampled one after another, were shifted to one time. highpass, bandpass, lowpass: a "
+                "filter, with its family, the order of one pass, corners_hz, and both_ways (run forward and backward, so "
+                "without delay). interpolate: electrodes, the probe's numbers of those whose signal was made of their "
+                "neighbours', in any of its SpikeGLX files. reference: mode, as in the column reference. rectify: the "
+                "absolute value. keep_one_in: n, one sample in so many was kept, which gives sampling_rate_hz. Empty for "
+                "no signal."),
+    ("reference", "global_cmr: the median over the probe's usable channels was taken from each. none: nothing was. "
                   "Empty for no signal."),
     ("clock", "session: the series' timestamps are this file's session time in seconds, the same as the trials' and the "
               "events'. Empty for no signal."),
@@ -336,12 +319,14 @@ def _series(nwb: NWBFile, part: SignalPart, name: str, rows: Mapping[int, int]) 
 
 
 def filtering_words(steps: Iterable[Mapping]) -> str:
-    """`filter_steps`' answer in words."""
-    said = {"align_channels": "the channels aligned in time", "interpolate_bad_channels": "bad channels interpolated",
-            "common_median_reference": "the probe's median taken away", "rectify": "rectified",
-            "downsample": "downsampled"}
-    return ", ".join(said.get(step["kind"]) or (
-        f"{step['kind'].replace('_', '-')} {'-'.join(f'{hz:g}' for hz in step['corners_hz'])} Hz (Butterworth, order "
+    """A signal's `filters` in words."""
+    said = {"align": lambda step: "the channels aligned in time",
+            "interpolate": lambda step: f"{len(step['electrodes'])} bad channel(s) interpolated",
+            "reference": lambda step: "the median of the probe's usable channels taken from each",
+            "rectify": lambda step: "rectified",
+            "keep_one_in": lambda step: f"one sample in {step['n']} kept"}
+    return ", ".join(said[step["kind"]](step) if step["kind"] in said else (
+        f"{step['kind']} {'-'.join(f'{hz:g}' for hz in step['corners_hz'])} Hz ({step['family'].capitalize()}, order "
         f"{step['order']}, forward and backward)") for step in steps)
 
 

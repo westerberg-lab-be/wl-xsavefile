@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
+import errno
 import json
 
 import h5py
@@ -148,7 +150,7 @@ def test_what_is_said_of_each_signal(path):
         lfp = row["signal"] == "lfp"
         assert (row["sampling_rate_hz"], row["edge_ms"], row["early_ms"]) == ((500, 6.0, 1.13) if lfp else (1000, 3.1, 0.74))
         assert (row["reference"], row["clock"], row["clock_method"], row["clock_reason"], row["reason"]) == (
-            "none" if lfp else "common_median", "session", "file_header", "no wave", "")
+            "none" if lfp else "global_cmr", "session", "file_header", "no wave", "")
         steps = json.loads(row["filters"])
         assert [step["corners_hz"] for step in steps if "corners_hz" in step] == (
             [[200.0]] if lfp else [[300.0], [500.0, 5000.0], [400.0]])
@@ -314,6 +316,30 @@ def test_a_signal_file_that_goes_while_it_is_copied_leaves_no_file(signals, tmp_
     with pytest.raises(OSError):
         write(tmp_path / "nwb" / "a.nwb", PROBES, parts)
     assert list((tmp_path / "nwb").iterdir()) == []
+
+
+def test_a_file_that_the_disk_has_no_room_for_is_not_begun(signals, tmp_path):
+    """A disk that fills while HDF5 writes can end the process, with no exception to catch. So the room is looked at
+    first, here on this machine's own disk, for a signal of 16 PB."""
+    long = dataclasses.replace(signals[0], n_samples=10**15)
+    with pytest.raises(OSError) as raised:
+        write(tmp_path / "nwb" / "a.nwb", PROBES, [long])
+    assert raised.value.errno == errno.ENOSPC and list((tmp_path / "nwb").iterdir()) == []
+
+
+def test_the_room_a_file_needs_is_all_it_holds_uncompressed(path, signals, monkeypatch, tmp_path):
+    from wl_xsavefile.nwb import write as writing
+
+    asked = []
+    room = writing.require_room
+    monkeypatch.setattr(writing, "require_room", lambda folder, n_bytes: asked.append((folder, n_bytes)) or room(folder, n_bytes))
+    write(tmp_path / "a.nwb", PROBES, signals)
+    held = []
+    with h5py.File(path, "r") as handle:
+        handle.visititems(lambda name, item: held.append(item.size * item.dtype.itemsize) if isinstance(item, h5py.Dataset)
+                          and not name.startswith("specifications") else None)
+    ((folder, n_bytes),) = asked
+    assert folder == tmp_path and sum(held) <= n_bytes < 1.2 * sum(held)
 
 
 BUILD = """

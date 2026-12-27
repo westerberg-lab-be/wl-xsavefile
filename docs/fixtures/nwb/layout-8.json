@@ -2101,7 +2101,7 @@
     },
     "edge_ms": {
      "kind": "float",
-     "means": "Within edge_ms of where a recording starts or ends, a value is not to be trusted. Beside samples that were lost, values that near are left out. NaN for none."
+     "means": "Within edge_ms of where a SpikeGLX file starts or ends, a value is not to be trusted. Beside samples that were lost, values that near are left out. NaN for none."
     },
     "early_ms": {
      "kind": "float",
@@ -2109,11 +2109,11 @@
     },
     "filters": {
      "kind": "json",
-     "means": "What was done to the recording, in order, as a JSON list: each step's kind; and of a filter its design, the order of one pass, corners_hz, and both_ways (run forward and backward, so without delay). downsample keeps one sample in n, to sampling_rate_hz, and is no filter. Empty for none."
+     "means": "What was done to the recording, in order, as a JSON list of steps. Each has its kind. align: the channels, which are sampled one after another, were shifted to one time. highpass, bandpass, lowpass: a filter, with its family, the order of one pass, corners_hz, and both_ways (run forward and backward, so without delay). interpolate: electrodes, the probe's numbers of those whose signal was made of their neighbours', in any of its SpikeGLX files. reference: mode, as in the column reference. rectify: the absolute value. keep_one_in: n, one sample in so many was kept, which gives sampling_rate_hz. Empty for no signal."
     },
     "reference": {
      "kind": "str",
-     "means": "common_median: the median over the probe's usable channels was taken from each. none: nothing was. Empty for no signal."
+     "means": "global_cmr: the median over the probe's usable channels was taken from each. none: nothing was. Empty for no signal."
     },
     "clock": {
      "kind": "str",

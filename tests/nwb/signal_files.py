@@ -8,12 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
-from wl_xsavefile.ephys.params import checked
+from wl_xsavefile.ephys import chain, signals
+from wl_xsavefile.ephys.params import MODELS, checked
 from wl_xsavefile.ephys.signal_file import write
 from wl_xsavefile.ephys.signals import Kept
 from wl_xsavefile.nwb.signals import Found
 
 RATES = {"lfp": 500.0, "mua": 1000.0}
+SOURCE_HZ = {"lfp": 2500.0, "mua": 30_000.0}
 BANDS = {"lfp": "preprocessing_lf", "mua": "preprocessing_ap"}
 
 
@@ -38,7 +40,12 @@ def found(folder: Path, kind: str, electrodes, start_s: float, stop_s: float, *,
     lost = np.array([[round((a - start_s) / step), round((b - start_s) / step)] for a, b in gaps]).reshape(-1, 2)
     for a, b in lost:
         sample = sample[(sample < a) | (sample >= b)]
-    said = {"kind": kind, "rate_hz": rate_hz, "early_ms": about.pop("early_ms", {"lfp": 1.13, "mua": 0.74}[kind]),
+    # As `ephys/making.py::make` says them.
+    filters, params = (MODELS[name].model_validate({k: v for k, v in about.items() if k in MODELS[name].model_fields})
+                       for name in (BANDS[kind], kind))
+    steps = [*chain.steps(filters, True, sorted(k for k, (_label, made) in (labels or {}).items() if made)),
+             *signals.steps(SOURCE_HZ[kind], kind, params)]
+    said = {"filters": json.dumps(steps), "reference": filters.reference_mode, "kind": kind, "rate_hz": rate_hz, "early_ms": about.pop("early_ms", {"lfp": 1.13, "mua": 0.74}[kind]),
             "clock_method": about.pop("clock_method", "wave"), "clock_reason": about.pop("clock_reason", ""),
             "parameters": json.dumps({**checked(BANDS[kind], {}), **checked(kind, {}), **about}), "software": "none"}
     path = folder / f"{name}.{kind}.{seed}.h5"

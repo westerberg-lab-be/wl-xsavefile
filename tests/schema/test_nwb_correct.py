@@ -313,15 +313,15 @@ def test_a_file_written_to_during_the_copy_is_left_and_tried_again(published, sh
 
     _session_key, key, _runs, _root = published
     live = _live(key, shares)
-    real = correct_module.patch_subject
+    real = correct_module.apart
 
-    def written_meanwhile(path, new, day):
+    def written_meanwhile(patch, *args):
         with open(live, "ab") as handle:  # what a writer does to the live file meanwhile
             handle.write(b"\0")
-        return real(path, new, day)
+        return real(patch, *args)
 
     before = (nwb_schema.NwbFile & key).fetch1("description")
-    monkeypatch.setattr(correct_module, "patch_subject", written_meanwhile)
+    monkeypatch.setattr(correct_module, "apart", written_meanwhile)
     _set_birth(datetime.date(2016, 3, 1))
     try:
         with pytest.raises(correct_module.ChangedWhileCorrecting):
@@ -372,6 +372,28 @@ def test_a_date_of_birth_now_unknown_is_not_written(published, shares):
         with pytest.raises(CorrectionRefused, match="date of birth is now unknown"):
             correct(key, shares, _DAY)
         assert not live.with_name(live.name + ".partial").exists()
+    finally:
+        _set_birth(_BIRTH)
+
+
+def test_a_disk_without_room_for_the_copy_keeps_the_old_file(published, shares, monkeypatch):
+    """HDF5 patches the copy, and a disk that fills under it ends the process. So no copy is begun."""
+    from types import SimpleNamespace
+
+    from wl_xsavefile.archive import room
+    from wl_xsavefile.nwb import correct as correct_module
+
+    _session_key, key, _runs, _root = published
+    live = _live(key, shares)
+    # As much as the file, and nothing to spare.
+    monkeypatch.setattr(room.shutil, "disk_usage", lambda folder: SimpleNamespace(
+        total=10**12, used=0, free=live.stat().st_size))
+    monkeypatch.setattr(correct_module.shutil, "copyfile", lambda *paths: pytest.fail("a copy was begun"))
+    _set_birth(datetime.date(2016, 3, 1))
+    try:
+        with pytest.raises(OSError, match="are needed"):
+            correct_module.correct(key, shares, _DAY)
+        assert correct_module.file_subject(live)["date_of_birth"] == _BIRTH
     finally:
         _set_birth(_BIRTH)
 

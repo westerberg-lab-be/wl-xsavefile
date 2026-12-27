@@ -117,22 +117,6 @@ def test_a_subject_without_a_date_of_birth_is_a_critical_finding(tmp_path):
             assert [f["check"] for f in findings if f["importance"] == "CRITICAL"] == ["check_subject_age"]
 
 
-def test_a_failed_write_leaves_no_file_under_the_final_name(tmp_path, monkeypatch):
-    from pynwb import NWBHDF5IO
-
-    from wl_xsavefile.nwb.session import new_file
-    from wl_xsavefile.nwb.write import write_atomically
-
-    def broken(self, container, **kwargs):
-        raise RuntimeError("disk full")
-
-    monkeypatch.setattr(NWBHDF5IO, "write", broken)
-    path = tmp_path / "f.nwb"
-    with pytest.raises(RuntimeError):
-        write_atomically(new_file(SESSION), path)
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_findings_ranked_above_critical_also_block(tmp_path):
     """The final review's I3: nwbinspector ranks PYNWB_VALIDATION (the file
     fails the NWB schema) and ERROR above CRITICAL. An ERROR that the file

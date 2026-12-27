@@ -69,7 +69,7 @@ def test_both_signals_of_both_probes_are_there(two):
         (True, "mua", "present", "")]
     for (_serial, kind), part in parts.items():
         assert part.rate_hz == {"lfp": 500.0, "mua": 1000.0}[kind] and part.clock_method == "wave"
-        assert part.reference == {"lfp": "none", "mua": "common_median"}[kind]
+        assert part.reference == {"lfp": "none", "mua": "global_cmr"}[kind]
         assert part.early_ms == pytest.approx({"lfp": 1.13, "mua": 0.74}[kind], abs=0.01)
 
 
@@ -133,6 +133,20 @@ def test_a_probe_without_an_insertion_was_never_looked_at(sessions):
     for kind in ("lfp", "mua"):
         assert (parts[serials[1], kind].state, parts[serials[1], kind].pieces) == ("not_placed", ())
         assert "no insertion" in parts[serials[1], kind].reason
+
+
+def test_a_segment_whose_sites_were_never_known_is_a_gap_that_says_so(sessions, monkeypatch):
+    """The probe is in its census, and it has no row of sites there."""
+    from wl_xsavefile.schema import ephys
+
+    activation, serials = sessions["restart"]
+    before = _parts(activation)[serials[0], "lfp"]
+    second = before.pieces[-1].path.name.split(".imec")[0]
+    monkeypatch.setattr(ephys, "SegmentConfig", ephys.SegmentConfig - {"system": "spikeglx", "segment_id": second})
+    part = _parts(activation)[serials[0], "lfp"]
+    assert part.state == "present" and len({piece.path for piece in part.pieces}) == 1
+    assert part.reason == f"{second}: the probe's sites are not known"
+    assert [why for *_when, why in part.gaps] == ["between_segments", "failed"]
 
 
 def test_a_probe_whose_sites_changed_inside_a_run(sessions):
@@ -274,6 +288,26 @@ def test_the_same_activation_built_again_has_the_same_checksums(files, sessions,
     assert again.description["checksums"] == files["two"].description["checksums"]
     paths = {row["dataset_path"] for row in again.description["checksums"]["datasets"]}
     assert {"/processing/ecephys/LFP/insertion-1/data", "/processing/ecephys/MUA_insertion-2/timestamps"} <= paths
+
+
+@pytest.mark.parametrize("share", [0.3, 0.6, 0.95])
+def test_a_file_that_hdf5_cannot_finish_costs_its_process_and_not_this_one(files, sessions, tmp_path, share):
+    """No file over a size is allowed, which fails HDF5 where a full disk does. What it does then differs: it raises, or
+    it ends its process."""
+    import resource
+
+    from wl_xsavefile.nwb.assemble import write_file
+    from wl_xsavefile.nwb.gather import gather
+
+    data = gather(sessions["two"][0])
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (int(files["two"].path.stat().st_size * share), hard))
+    try:
+        with pytest.raises((OSError, RuntimeError)):
+            write_file(data, tmp_path / "cut.nwb")
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert list(tmp_path.iterdir()) == []
 
 
 # -- waiting ----------------------------------------------------------------------------------------------------------
