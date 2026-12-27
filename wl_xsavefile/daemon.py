@@ -29,6 +29,7 @@ import datajoint as dj
 # this module itself holds the name, not if `_archive_stage` reached it via
 # `wl_xsavefile.archive.stage.archive_session` on every call. See
 # `_archive_stage` below for how the two archival helpers are then combined.
+from wl_xsavefile.archive.in_use import InUse
 from wl_xsavefile.archive.stage import (
     archive_session,
     nas_root_for_subject,
@@ -747,10 +748,11 @@ def reap_stale_jobs(
 #: person, as it always has.
 _TRIED_AGAIN = (ephys.ProbeClock, ephys.Preprocessing, ephys.Signal)
 _TRY_AGAIN_AFTER_S = 60 * 60
-#: OSError and those of its kind that Python itself raises, by the name DataJoint stores in front of the message.
-_OS_ERRORS = frozenset(
+#: OSError and those of its kind that Python itself raises, and a session that was being freed just then, by the name
+#: DataJoint stores in front of the message.
+_OS_ERRORS = frozenset((InUse.__name__, *(
     kind.__name__ for kind in (OSError, *OSError.__subclasses__(), *ConnectionError.__subclasses__())
-    if kind.__module__ == "builtins")
+    if kind.__module__ == "builtins")))
 #: What DataJoint stores where the rows a three-part make had read were others by the time it wrote.
 _CHANGED_FETCH = "DataJointError: Referential integrity failed! The `make_fetch` data has changed"
 
@@ -778,7 +780,9 @@ def retry_passing_faults(older_than_s: int = _TRY_AGAIN_AFTER_S) -> dict[str, di
         if job.target.full_table_name not in names:
             continue
         interval = job.adapter.interval_expr(max(int(older_than_s), 0), "second")
-        old = (job.errors & f"completed_time <= CURRENT_TIMESTAMP(3) - {interval}").proj("error_message").to_dicts()
+        # What was refused because its source had changed is asked for again at once: nothing is out of order.
+        old = (job.errors & [f"completed_time <= CURRENT_TIMESTAMP(3) - {interval}", {"error_message": _CHANGED_FETCH}]
+               ).proj("error_message").to_dicts()
         faults = [(row, message) for row in old if _passes(message := row.pop("error_message"))]
         for key, _message in faults:
             # In `error` still: another pass may have it by now.

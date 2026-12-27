@@ -2,7 +2,7 @@
 section 4): LFP or MUA in 16-bit numbers with one scale, and when each sample was.
 
 **A file under its name is whole.** It is written under another, read again and compared, and only then renamed. What a
-killed process leaves begins with a dot, and the next write of the same signal removes it.
+killed process leaves begins with a dot, and the next write under the same name removes it.
 
 **The times stand in the file**, one for each sample, so a reader needs neither the database nor the clock's fit."""
 
