@@ -281,6 +281,17 @@ def test_a_file_that_contradicts_itself_is_refused(path, tmp_path, change, error
         read_signal(_with(path, tmp_path, change), "insertion-1", "lfp")
 
 
+@pytest.mark.parametrize(("state", "error"), [("failed", SignalAbsent), ("missing", PartMissing)])
+def test_a_state_word_that_the_layout_has_not_is_refused(path, tmp_path, state, error):
+    def change(handle):
+        _says(state, "too short")(handle)
+        _no_series(handle)
+        handle["processing/wl_xsavefile/neural_signals/series"][0] = ""
+
+    with pytest.raises(error):
+        read_signal(_with(path, tmp_path, change), "insertion-1", "lfp")
+
+
 def test_a_layout_to_come_is_refused(path, tmp_path):
     def number(handle):
         handle["processing/wl_xsavefile/file_identity/layout"][0] = 9
