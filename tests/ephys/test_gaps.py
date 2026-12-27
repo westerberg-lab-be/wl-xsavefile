@@ -10,7 +10,7 @@ from spikeinterface.core import NumpyRecording
 
 from tests.ephys.recorded_run import write_run
 from wl_xsavefile.ephys import gaps
-from wl_xsavefile.ephys.gaps import filled, shortest
+from wl_xsavefile.ephys.gaps import bridged, filled, shortest
 from wl_xsavefile.ephys.reader import open_probe
 from wl_xsavefile.synth.recipe import CI_RECIPE, SessionRecipe, SyncWaveSpec
 from wl_xsavefile.synth.session import generate_session
@@ -100,6 +100,59 @@ def test_a_probe_that_missed_everything_has_a_problem_and_no_channels(tmp_path):
     nidq.with_suffix(".meta").touch()
     problem, channels = look(nidq, "spikeglx", "imec0", "ap", electrode_rows("NP1000")[:N], PreprocessingApParams())
     assert "missed samples all through" in problem and channels == []
+
+
+# -- the line across a gap -----------------------------------------------------------------------------------------------
+
+
+GAPS = np.array([[0, 40], [1000, 1003], [1010, 1500], [2990, 3000]])
+
+
+def _with_gaps(tmp_path):
+    bits = _bits(3000) + np.resize([400, -400, 100], N).astype(np.int16)
+    for first, last in GAPS:
+        bits[first:last] = 0
+    return _opened(tmp_path, bits)
+
+
+def test_a_line_joins_the_samples_on_both_sides_of_a_gap_and_nothing_else_changes(tmp_path):
+    """At an end of the file, where there is one side only, that side's value is held."""
+    raw = _with_gaps(tmp_path)
+    before, after = raw.get_traces(), bridged(raw, GAPS).get_traces()
+    assert after.dtype == np.float32
+    recorded = np.ones(3000, dtype=bool)
+    for first, last in GAPS:
+        recorded[first:last] = False
+    assert np.array_equal(after[recorded], before[recorded])
+    assert np.all(after[:40] == before[40]) and np.all(after[2990:] == before[2989])
+    for first, last in GAPS[1:3]:
+        ends = before[[first - 1, last]]
+        share = (np.arange(first, last) - (first - 1))[:, None] / (last - first + 1)
+        np.testing.assert_allclose(after[first:last], ends[0] + share * (ends[1] - ends[0]), atol=1e-3)
+
+
+def test_a_part_of_it_read_alone_is_the_same(tmp_path):
+    """Also a part that begins or ends in a gap, or lies in one, and of some channels only."""
+    made = bridged(_with_gaps(tmp_path), GAPS)
+    whole = made.get_traces()
+    for start, stop in ((0, 10), (30, 1001), (1001, 1002), (1002, 1200), (1200, 1300), (1499, 2995), (2995, 3000)):
+        np.testing.assert_array_equal(made.get_traces(start_frame=start, end_frame=stop), whole[start:stop])
+    np.testing.assert_array_equal(made.get_traces(start_frame=30, end_frame=1200, channel_ids=made.channel_ids[[7, 3]]),
+                                  whole[30:1200, [7, 3]])
+
+
+def test_it_keeps_what_the_chain_needs_to_know(tmp_path):
+    raw = _with_gaps(tmp_path)
+    made = bridged(raw, GAPS)
+    for name in ("channel", "electrode", "inter_sample_shift"):
+        assert np.array_equal(made.get_property(name), raw.get_property(name))
+    assert np.array_equal(made.get_channel_locations(), raw.get_channel_locations())
+    assert bridged(raw, GAPS[:0]) is raw
+
+
+def test_a_file_that_is_one_gap_stays_nought(tmp_path):
+    raw = _opened(tmp_path, np.zeros((500, N), dtype=np.int16))
+    assert not bridged(raw, np.array([[0, 500]])).get_traces().any()
 
 
 # -- the synthetic recording -------------------------------------------------------------------------------------------

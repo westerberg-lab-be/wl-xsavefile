@@ -57,3 +57,41 @@ def filled(recording: BaseRecording, min_samples: int = 3, first: int = 0, last:
                 runs.append([start + a, start + b])
     found = np.array(runs, dtype=np.int64).reshape(-1, 2)
     return found[found[:, 1] - found[:, 0] >= min_samples]
+
+
+def bridged(recording: BaseRecording, gaps: np.ndarray) -> BaseRecording:
+    """`recording` with a straight line across each of `gaps` (`filled`'s), on each channel from the sample before it to
+    the one after; at an end of the file, the value of the one side there is.
+
+    **For the filters alone.** The zeros are a step as large as a channel's offset, and at 1 mV it would still be 7 to
+    11 uV in a signal where 1% of it is left. What stands on the line was not recorded, and is kept by nobody
+    (`signals.plan`)."""
+    from spikeinterface.preprocessing.basepreprocessor import BasePreprocessor, BasePreprocessorSegment
+
+    if not len(gaps):
+        return recording
+
+    class Segment(BasePreprocessorSegment):
+        def get_traces(self, start_frame: int, end_frame: int, channel_indices) -> np.ndarray:
+            def read(first: int, last: int) -> np.ndarray:
+                return self.parent_recording_segment.get_traces(first, last, channel_indices)
+
+            traces = np.array(read(start_frame, end_frame), dtype=np.float32)
+            n_samples = self.get_num_samples()
+            here = slice(np.searchsorted(gaps[:, 1], start_frame, "right"), np.searchsorted(gaps[:, 0], end_frame))
+            for first, last in gaps[here].tolist():
+                sides = [read(at, at + 1)[0].astype(np.float64) for at in (first - 1, last) if 0 <= at < n_samples]
+                if not sides:
+                    continue
+                a, b = max(first, start_frame), min(last, end_frame)
+                share = (np.arange(a, b) - first + 1)[:, None] / (last - first + 1)
+                traces[a - start_frame:b - start_frame] = sides[0] + share * (sides[-1] - sides[0])
+            return traces
+
+    class Bridged(BasePreprocessor):
+        def __init__(self, parent):
+            BasePreprocessor.__init__(self, parent, dtype="float32")
+            for segment in parent.segments:
+                self.add_recording_segment(Segment(segment))
+
+    return Bridged(recording)

@@ -6,7 +6,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from wl_xsavefile.ephys.params import PreprocessingApParams, PreprocessingLfParams, checked
+from wl_xsavefile.ephys.params import (
+    LfpParams,
+    MuaParams,
+    PreprocessingApParams,
+    PreprocessingLfParams,
+    SignalParams,
+    checked,
+)
 
 AP, LF = "preprocessing_ap", "preprocessing_lf"
 
@@ -48,3 +55,30 @@ def test_what_is_returned_says_everything_and_checks_to_itself():
 def test_another_type_is_left_as_it_is():
     params = {"nblocks": 4}
     assert checked("clustering", params) is params
+
+
+# -- the two signals' ---------------------------------------------------------------------------------------------------
+
+
+def test_the_signals_defaults_are_the_designs_and_each_type_has_its_own():
+    lfp = {"lfp_lowpass_hz": 200.0, "lfp_rate_hz": 500.0}
+    mua = {"mua_band_hz": (500.0, 5000.0), "mua_lowpass_hz": 400.0, "mua_rate_hz": 1000.0}
+    assert checked("lfp", {}) == lfp == LfpParams().model_dump()
+    assert checked("mua", {}) == mua == MuaParams().model_dump()
+    assert SignalParams().model_dump() == {**lfp, **mua}
+
+
+@pytest.mark.parametrize(("paramset_type", "params", "names"), [
+    ("lfp", {"mua_rate_hz": 1000.0}, "mua_rate_hz"), ("mua", {"lfp_rate_hz": 500.0}, "lfp_rate_hz"),
+    ("lfp", {"lfp_rate_hz": 0.0}, "lfp_rate_hz"), ("mua", {"mua_band_hz": (5000.0, 500.0)}, "mua_band_hz"),
+    ("mua", {"mua_band_hz": (0.0, 500.0)}, "mua_band_hz"),
+    # More than this part of the rate would come back at a false frequency.
+    ("lfp", {"lfp_lowpass_hz": 201.0}, "lfp_lowpass_hz"), ("lfp", {"lfp_rate_hz": 499.0}, "lfp_lowpass_hz"),
+    ("mua", {"mua_lowpass_hz": 401.0}, "mua_lowpass_hz")])
+def test_a_signal_that_could_not_be_is_refused_by_name(paramset_type, params, names):
+    with pytest.raises(ValidationError, match=names):
+        checked(paramset_type, params)
+
+
+def test_a_faster_lfp_is_possible():
+    assert checked("lfp", {"lfp_rate_hz": 1000, "lfp_lowpass_hz": 400})["lfp_lowpass_hz"] == 400.0
