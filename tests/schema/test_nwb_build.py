@@ -663,6 +663,43 @@ def test_the_command_builds_once_and_rebuilds_only_when_its_row_is_deleted(activ
     assert (nwb_schema.NwbFile.Dataset & key).to_dicts(order_by="dataset_path") == checksums
 
 
+def test_nobody_frees_the_session_while_its_file_is_written(activation, prefix, monkeypatch, tmp_path_factory, capsys):
+    """By hand it is another process than either of the daemon's. And none is begun of a session that is being freed."""
+    from wl_xsavefile.archive.in_use import InUse, moving
+    from wl_xsavefile.cli.main import main
+    from wl_xsavefile.nwb import build as build_module
+    from wl_xsavefile.responder.jobs import accept
+    from wl_xsavefile.schema import ingest
+    from wl_xsavefile.schema import nwb as nwb_schema
+
+    session_key, _key, runs = activation
+    session_dir = Path((ingest.Ingestion & session_key).fetch1("session_dir"))
+    key = accept(_request(session_key, "nwbstep1-command", _montage(runs), runs, run_numbers=[runs[0]["run_number"]]),
+                 prefix=prefix)
+    (nwb_schema.NwbFile & key).delete(prompt=False)
+    argv = _command(key, tmp_path_factory.mktemp("nwb-held"), prefix)
+    capsys.readouterr()
+    with moving(session_dir):
+        assert main(argv) == 1
+    said = capsys.readouterr().out
+    assert f"{session_dir} is being freed" in said and "rehydrate" in said and not nwb_schema.NwbFile & key
+    gather, write, seen = build_module.gather, build_module.write_file, []
+
+    def held(function):
+        def call(*args):
+            with pytest.raises(InUse), moving(session_dir):
+                pass
+            seen.append(function.__name__)
+            return function(*args)
+        return call
+
+    monkeypatch.setattr(build_module, "gather", held(gather))
+    monkeypatch.setattr(build_module, "write_file", held(write))
+    assert main(argv) == 0 and seen == ["gather", "write_file"]
+    with moving(session_dir):
+        pass
+
+
 def test_the_daemon_stage_records_every_activation(activation, daemon_module, prefix, tmp_path_factory):
     """`run_once(nwb_root=...)`: one `NwbFile` row per activation, with its
     datasets; without a root the stage is skipped and says so."""

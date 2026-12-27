@@ -21,6 +21,7 @@ import h5py
 
 from wl_xsavefile.archive.room import apart, require_room
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
+from wl_xsavefile.running import at
 
 SUBJECT = "/general/subject"
 # The four datasets a correction rewrites, and the only ones it may: every
@@ -448,6 +449,7 @@ def run_corrections(slow, fast=None, freed: list[dict] | None = None,
     down.update({tier: f"the {tier} share is not configured" for tier in ("slow", "fast") if tier not in shares})
     held_back = dict.fromkeys(down, 0)
     for key in stale:
+        at("NWB files", key)
         try:
             session = {"subject": key["subject"], "session_datetime": key["session_datetime"]}
             placement = current_placement(key)

@@ -1029,6 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         from wl_xsavefile.schema import nwb as nwb_schema
 
         from wl_xsavefile.archive import scratch
+        from wl_xsavefile.archive.in_use import InUse
         from wl_xsavefile.nwb.gather import readiness
         from wl_xsavefile.nwb.lock import Busy, exclusive
         from wl_xsavefile.schema import request as request_schema
@@ -1075,6 +1076,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if result.status == "written" else 1
         except Busy as busy:
             print(f"{busy}; try again when it finishes")
+            return 1
+        except InUse as held:
+            print(f"{held.filename} {held.strerror}: rehydrate the session when that is done (wlxsf rehydrate)")
             return 1
 
     if args.group == "daemon":

@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
+from collections.abc import Iterator
 from pathlib import Path
 
+from wl_xsavefile.archive.in_use import reading
 from wl_xsavefile.nwb.assemble import write_file
 from wl_xsavefile.nwb.checksums import dataset_checksums
 from wl_xsavefile.nwb.describe import describe
@@ -14,6 +17,7 @@ from wl_xsavefile.nwb.gather import Refused, gather, readiness
 from wl_xsavefile.nwb.signals import KINDS
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
 from wl_xsavefile.nwb.write import clear_partials
+from wl_xsavefile.running import at
 
 
 @dataclasses.dataclass
@@ -52,22 +56,38 @@ def _recorded_for_another(activation_key: dict, path: Path) -> dict | None:
     return None
 
 
+@contextlib.contextmanager
+def _held(session_key: dict) -> Iterator[None]:
+    """Its session's folder on scratch, so that nobody frees it or its signals meanwhile (`archive/in_use.py`). One that
+    is not there is not held: `gather` says what is missing."""
+    from wl_xsavefile.schema import ingest
+
+    with contextlib.ExitStack() as held:
+        for folder in (ingest.Ingestion & {k: session_key[k] for k in ("subject", "session_datetime")}
+                       ).to_arrays("session_dir"):
+            if Path(folder).is_dir():
+                held.enter_context(reading(Path(folder)))
+        yield
+
+
 def build(activation_key: dict, nwb_root: Path) -> BuildResult:
     """Gather, write atomically, checksum and inspect one activation's file.
-    A refusal writes nothing."""
-    try:
-        data = gather(activation_key)
-    except Refused as refusal:
-        return BuildResult(status="refused", reason=str(refusal))
-    path = nwb_path(nwb_root, data.session["subject"]["subject_id"], data.session["session_id"],
-                    data.session["identifier"])
-    other = _recorded_for_another(activation_key, path)
-    if other is not None:
-        # Never replace another activation's recorded file (the final
-        # review's C1, second line): one subject's two rigs can number the
-        # same day's sessions alike.
-        return BuildResult(status="refused", reason=f"{path} is already recorded for {other}")
-    write_file(data, path)
+    A refusal writes nothing. Raises `archive.in_use.InUse` where the session
+    is being freed."""
+    with _held(activation_key):
+        try:
+            data = gather(activation_key)
+        except Refused as refusal:
+            return BuildResult(status="refused", reason=str(refusal))
+        path = nwb_path(nwb_root, data.session["subject"]["subject_id"], data.session["session_id"],
+                        data.session["identifier"])
+        other = _recorded_for_another(activation_key, path)
+        if other is not None:
+            # Never replace another activation's recorded file (the final
+            # review's C1, second line): one subject's two rigs can number the
+            # same day's sessions alike.
+            return BuildResult(status="refused", reason=f"{path} is already recorded for {other}")
+        write_file(data, path)
     findings = inspect_file(path)
     status = "invalid" if n_critical(findings) else "written"
     checksums = dataset_checksums(path)
@@ -307,6 +327,7 @@ def run_stage(nwb_root: Path, freed: list[dict] | None = None) -> tuple[int, lis
                 errors.append(f"NwbFile {key}: its session's scratch was reclaimed; rehydrate it "
                               "(wlxsf rehydrate) to build this activation")
             continue
+        at("NWB files", key)
         try:
             if request.is_superseded(key) or request.retired_by(key) is not None or readiness(key) is not None:
                 continue
