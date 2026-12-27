@@ -60,6 +60,10 @@ class Unreadable(ValueError):
     reading them again gives the same. A fault of the machine, or a session's folder that is gone, stays an OSError."""
 
 
+class LfFileGone(Unreadable):
+    """A Neuropixels 1.0 without its LF file."""
+
+
 class SitesDisagree(ValueError):
     """The recording's sites are not the ones the database has for it. Neither is taken over the other: signals on
     the wrong electrodes look like any others."""
@@ -88,7 +92,7 @@ def open_probe(nidq_bin: Path, stream: str, band: Literal["ap", "lf"]) -> BaseRe
         if band == "lf" and probe.annotations.get("lf_sample_frequency_hz"):
             meta = ap_meta.with_name(ap_meta.name.removesuffix("ap.meta") + "lf.meta")
             if not meta.is_file():
-                raise Unreadable(f"{meta.name}: the LF file is gone, and the AP band of a {fields['imDatPrb_pn']} does "
+                raise LfFileGone(f"{meta.name}: the LF file is gone, and the AP band of a {fields['imDatPrb_pn']} does "
                                  "not hold the low frequencies")
             fields = meta_fields(meta)
             probe = _of_lf_channels(probe, _saved_channels(ap_meta, ap_fields, "ap"), meta, fields)

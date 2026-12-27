@@ -573,6 +573,8 @@ third_party:
       and its 4 Hz pursuit low-pass (design spec
       2026-09-26-remodnav-design.md section 7). Reimplementing Gustafsson's
       initial conditions would be one more reimplementation to validate.
+      wl_xsavefile/ephys/signals.py filters the LFP and the MUA with its butter
+      and sosfiltfilt.
       The floor is 1.17 because 1.17.1 is the oldest release the fidelity
       check (spec section 5.1) has run against; nothing older is tested.
   - name: numba
@@ -802,7 +804,8 @@ third_party:
     why: >-
       wl_xsavefile/nwb/checksums.py and correct.py read and rewrite NWB files
       with it directly, and the published reader (nwb/read.py, for wl-xgameover)
-      reads with it alone. It arrived only through pynwb, so `wlo stack` named it
+      reads with it alone. wl_xsavefile/ephys/signal_file.py keeps the LFP and
+      the MUA in its files on scratch. It arrived only through pynwb, so `wlo stack` named it
       nowhere. The floor is the version the suite runs on; no ceiling.
   - name: hdmf
     constraint: ">=6.1"

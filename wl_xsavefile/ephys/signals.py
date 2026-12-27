@@ -1,12 +1,12 @@
 """LFP and MUA of one recording, in numbers and no file (design spec `2026-12-25-neural-signals-design.md` section 4).
 
-LFP is a low-pass at 200 Hz. MUA is the band from 500 to 5000 Hz, its absolute value, and a low-pass at 400 Hz. Both are
-then thinned to one sample in n. Every filter is a Butterworth run forward and backward, so it adds no delay, and spreads
-a sudden change backward as well as forward: `early_ms` and `edge_ms` say how far.
+LFP is a low-pass at 200 Hz. MUA is the band from 500 to 5000 Hz, its absolute value, and a low-pass at 400 Hz. Both
+are then thinned to one sample in n. Every filter is a Butterworth run forward and backward, so it adds no delay, and
+spreads a sudden change backward as well as forward: `early_ms` and `edge_ms` say how far.
 
-**The samples stay the recording's own.** The kept ones are those whose number is a multiple of n, counted from the file's
-first, and no value is made up for a time in between. So how the work is cut into pieces changes nothing: each is read with
-a margin that the filters forget within."""
+**The samples stay the recording's own.** The kept ones are those whose number is a multiple of n, counted from the
+file's first, and no value is made up for a time in between. So how the work is cut into pieces changes nothing: each
+is read with a margin that the filters forget within."""
 
 from __future__ import annotations
 
@@ -59,8 +59,7 @@ class Kept:
 
 def plan(n_samples: int, rate_hz: float, kind: Kind, params: LfpParams | MuaParams, gaps: np.ndarray) -> Kept:
     """What is kept of a recording of `n_samples` at `rate_hz` in which `gaps` (`gaps.filled`'s) were not recorded."""
-    wanted_hz = params.lfp_rate_hz if kind == "lfp" else params.mua_rate_hz
-    every = max(1, round(rate_hz / wanted_hz))
+    every = _every(rate_hz, kind, params)
     edge = edge_ms(kind, params)
     reach = int(np.floor(edge / 1000 * rate_hz))
     kept = np.ones(-(-n_samples // every), dtype=bool)
@@ -68,6 +67,15 @@ def plan(n_samples: int, rate_hz: float, kind: Kind, params: LfpParams | MuaPara
         # The multiples of `every` from `first - reach` up to `last - 1 + reach`.
         kept[max(-(-(first - reach) // every), 0):(last - 1 + reach) // every + 1] = False
     return Kept(np.flatnonzero(kept).astype(np.int64) * every, np.asarray(gaps, dtype=np.int64).reshape(-1, 2), edge)
+
+
+def kept_rate_hz(rate_hz: float, kind: Kind, params: LfpParams | MuaParams) -> float:
+    """What is left of `rate_hz`: a whole part of it, the nearest to what `params` ask for."""
+    return rate_hz / _every(rate_hz, kind, params)
+
+
+def _every(rate_hz: float, kind: Kind, params: LfpParams | MuaParams) -> int:
+    return max(1, round(rate_hz / (params.lfp_rate_hz if kind == "lfp" else params.mua_rate_hz)))
 
 
 def pieces(recording: BaseRecording, kind: Kind, params: LfpParams | MuaParams, kept: Kept, *,

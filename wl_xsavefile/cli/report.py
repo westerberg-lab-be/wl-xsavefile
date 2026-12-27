@@ -452,6 +452,26 @@ def _orphaned_archiving_dirs(root: Path) -> list[Path]:
     return sorted(orphaned)
 
 
+def _signals_without_a_session(root: Path) -> list[Path]:
+    """`.<session>.signals` folders (`schema/ephys.py::signals_dir`) whose session's folder is not beside them. Freeing
+    a session removes its signals too, so one that stands alone is what a failed removal left, or its session was moved
+    by hand. Best-effort as `_orphaned_archiving_dirs` is."""
+    from wl_xsavefile.schema.ephys import SIGNALS
+
+    try:
+        candidates = list(root.glob(f".*{SIGNALS}"))
+    except OSError:
+        return []
+    alone = []
+    for path in candidates:
+        try:
+            if path.is_dir() and not (root / path.name[1:-len(SIGNALS)]).is_dir():
+                alone.append(path)
+        except OSError:
+            continue
+    return sorted(alone)
+
+
 def _unreclaimed_sessions(
     root: Path, prefix: str = DEFAULT_PREFIX
 ) -> tuple[list[dict], int]:
@@ -1629,8 +1649,9 @@ def _failed_lines(prefix: str = DEFAULT_PREFIX) -> tuple[int, list[str]]:
     if len(failed) > len(lines):
         lines.append(f"- and {len(failed) - len(lines)} more")
     if failed:
-        lines += ["", "A fault of the machine in ProbeClock or Preprocessing is tried again after an hour. Any other "
-                      "key waits until a person deletes its row from the table's `jobs`; the next pass then tries it."]
+        lines += ["", "A fault of the machine in ProbeClock, Preprocessing or Signal is tried again after an hour. "
+                      "Any other key waits until a person deletes its row from the table's `jobs`; the next pass then "
+                      "tries it."]
     return len(failed), lines
 
 
@@ -1652,6 +1673,28 @@ def _preprocessing_lines(since: datetime.datetime, prefix: str = DEFAULT_PREFIX)
         lines.append(f"- `{Path(row['session_dir']).name}` — `{row['subject']}` @ "
                      f"{row['session_datetime']:%Y-%m-%d %H:%M} — probe {row['probe_serial']} (insertion "
                      f"{row['insertion_number']}) in {row['segment_id']}, {row['band']} band: {row['problem']}")
+    return lines
+
+
+def _signal_lines(since: datetime.datetime, prefix: str = DEFAULT_PREFIX) -> list[str]:
+    """Each LFP and MUA of a session landed since `since` that could not be made though its band could be filtered, and
+    why (`ephys.Signal.problem`). One whose band could not is under the probes that cannot be filtered. One whose filters
+    hold no longer is left out."""
+    from wl_xsavefile.schema import ephys, ingest
+
+    ephys.activate(prefix=prefix)
+    rows = ((ephys.Signal & "problem != ''" & (ephys.Preprocessing & "problem = ''").proj())
+            * ephys.ProbeInsertion.proj("probe_serial")
+            * (ingest.Ingestion & f"ingested_at > '{since:%Y-%m-%d %H:%M:%S}'").proj("session_dir")).to_dicts(
+        order_by=("subject", "session_datetime", "insertion_number", "segment_id", "kind"))
+    lines = []
+    for row in rows:
+        held = ephys.held_signal(row, row["kind"])
+        if held is not None and any(row[name] != value for name, value in held.items()):
+            continue
+        lines.append(f"- `{Path(row['session_dir']).name}` — `{row['subject']}` @ "
+                     f"{row['session_datetime']:%Y-%m-%d %H:%M} — probe {row['probe_serial']} (insertion "
+                     f"{row['insertion_number']}) in {row['segment_id']}, {row['kind'].upper()}: {row['problem']}")
     return lines
 
 
@@ -2084,6 +2127,7 @@ def build_report(
     # treated as zero.
     verified_archives = _verified_archives(prefix=prefix, nas_root=nas_root)
     orphaned_archiving = _orphaned_archiving_dirs(root)
+    signals_alone = _signals_without_a_session(root)
     interrupted_staging = _interrupted_staging_dirs(root)
     # Task-11 brief, Controller ruling A: computed here, not inside
     # `gather_readings` -- see `_eye_rows`' own docstring for why.
@@ -2180,6 +2224,10 @@ def build_report(
     unfiltered = _preprocessing_lines(landing.to_naive_utc(at - datetime.timedelta(days=_NI_WINDOW_DAYS)), prefix)
     lines += ["", f"## Probes that cannot be filtered ({_NI_WINDOW_DAYS} days) — {len(unfiltered)}", "",
               *(unfiltered or ["- none"])]
+    # Section 4 of the same.
+    unmade = _signal_lines(landing.to_naive_utc(at - datetime.timedelta(days=_NI_WINDOW_DAYS)), prefix)
+    lines += ["", f"## Signals that were not made ({_NI_WINDOW_DAYS} days) — {len(unmade)}", "",
+              *(unmade or ["- none"])]
 
     restarts = _syncbox_restarts(prefix)
     lines += ["", f"## Sync box restarts — {len(restarts)}", ""]
@@ -2329,6 +2377,10 @@ def build_report(
             "a future successful archive of the same session): "
             + ", ".join(f"`{path}`" for path in orphaned_archiving)
         ]
+    if signals_alone:
+        noun = "folder" if len(signals_alone) == 1 else "folders"
+        lines += [f"- {len(signals_alone)} {noun} of LFP and MUA whose session's folder is gone (they are made from it "
+                  "and serve nothing without it; remove by hand): " + ", ".join(f"`{path}`" for path in signals_alone)]
     if interrupted_staging:
         noun = "directory" if len(interrupted_staging) == 1 else "directories"
         lines += [

@@ -670,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
             Refused,
             free_session,
             refuse_leftovers,
+            scratch_bytes,
             scratch_state,
         )
         from wl_xsavefile.archive.verify import _expected_digests
@@ -734,7 +735,7 @@ def main(argv: list[str] | None = None) -> int:
             detail = f" -- {condition.detail}" if condition.detail else ""
             print(f"  [{status}] {condition.name}{detail}")
 
-        would_free = sum(p.stat().st_size for p in session_dir.rglob("*") if p.is_file())
+        would_free = scratch_bytes(session_dir)
         verdict = "reclaimable" if archive_reclaim.reclaimable(predicate) else "NOT reclaimable"
         print(f"\n{verdict} -- would free {would_free} bytes from {session_dir} if it were.")
 

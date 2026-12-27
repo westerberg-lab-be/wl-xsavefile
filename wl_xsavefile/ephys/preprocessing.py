@@ -37,7 +37,7 @@ class Stimulated(ValueError):
 
 #: What is wrong with the recording or with what a person chose, and stays so. Anything else raises: a fault of the
 #: machine passes, one of the program is not the recording's, and a choice that is not built is refused when it is made.
-_FAULTS = (Unreadable, SitesDisagree, TooShort, NothingRecorded, NoSites, NothingLeft, NoSuchChannel, Stimulated)
+FAULTS = (Unreadable, SitesDisagree, TooShort, NothingRecorded, NoSites, NothingLeft, NoSuchChannel, Stimulated)
 
 
 def open_segment(run: Path, system: str, stream: str | None, band: Literal["ap", "lf"],
@@ -67,17 +67,23 @@ def look(run: Path, system: str, stream: str | None, band: Literal["ap", "lf"], 
         labels = find_labels(recording, params)
         # Nothing is read. What cannot be filtered is found out here, not by the stage that wants the signal.
         filtered(recording, params, labels)
-    except _FAULTS as exc:
-        folder = run if system == _INTAN else run.parent
-        needed = ((run / INFO_FILENAME,) if system == _INTAN
-                  else (ap_meta_of(run, stream), run, run.with_suffix(".meta")))
-        gone = [path.name for path in needed if not path.is_file()]
-        if gone:
-            raise FileNotFoundError(f"{folder}: {', '.join(gone)} gone while the channels were looked at") from exc
-        # A person reads it in the report. This machine's folders are not for the database.
-        return str(exc).replace(f"{folder}{os.sep}", ""), []
+    except FAULTS as exc:
+        return words_of(exc, run, system, stream, "the channels were looked at"), []
     return "", [
         {"electrode": electrode, "label": label, "interpolated": interpolated, "overridden": channel in params.labels}
         for electrode, channel, label, interpolated in zip(
             recording.get_property("electrode").tolist(), recording.get_property("channel").tolist(), labels.label,
             labels.interpolated, strict=True)]
+
+
+def words_of(fault: Exception, run: Path, system: str, stream: str | None, doing: str) -> str:
+    """One of `FAULTS` as a row's `problem`. Raises FileNotFoundError instead where a file every band needs is gone by
+    now, while `doing`."""
+    folder = run if system == _INTAN else run.parent
+    needed = ((run / INFO_FILENAME,) if system == _INTAN
+              else (ap_meta_of(run, stream), run, run.with_suffix(".meta")))
+    gone = [path.name for path in needed if not path.is_file()]
+    if gone:
+        raise FileNotFoundError(f"{folder}: {', '.join(gone)} gone while {doing}") from fault
+    # A person reads it in the report. This machine's folders are not for the database.
+    return str(fault).replace(f"{folder}{os.sep}", "")

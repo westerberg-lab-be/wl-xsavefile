@@ -36,8 +36,8 @@ def write(path: Path, pieces: Iterable[tuple[slice, np.ndarray]], kept: Kept,
     """Write `pieces` (`signals.pieces`') to `path`, making its folder, and answer the file's digest.
 
     `session_s` gives session seconds for samples of the recording, for the kept ones and for the gaps' two ends.
-    `electrodes` are the columns'. `attrs` go into the file as they are and must have `rate_hz`; the scale, `edge_ms` and
-    the unit are added to them.
+    `electrodes` are the columns'. `attrs` go into the file as they are and must have `rate_hz`; the scale, `edge_ms`
+    and the unit are added to them.
 
     A fault of the machine is raised as an OSError, whichever way HDF5 tells of it, and leaves nothing behind."""
     path.parent.mkdir(parents=True, exist_ok=True)

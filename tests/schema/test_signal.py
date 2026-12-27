@@ -1,0 +1,584 @@
+"""`ephys.Signal` through the daemon (design spec `2026-12-25-neural-signals-design.md` sections 4, 5 and 7): the LFP
+and the MUA of every probe in every segment, as files beside the session's folder, each value at its session time."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import spikeinterface
+
+from tests.ephys.recorded_run import AP_BIT_UV, LF_BIT_UV, imro_1, write_band
+from tests.ephys.test_chain import AP_HZ, LF_HZ, N, _brain
+from tests.identities import new_animal, new_serial
+from tests.schema.test_preprocessing import (
+    BANKS,
+    _age,
+    _folder,
+    _made_again,
+    _no_lf,
+    _on,
+    _other_defaults,
+    _pass,
+    _put,
+    _segment,
+    _standing,
+    _status,
+    _write,
+)
+from tests.schema.test_spikeglx_restart import _session
+
+#: Each probe's clock against the NI card's, and the NI card's against session time.
+PPM, NI_PPM = {"imec0": 400.0, "imec1": -250.0}, 18.0
+PRE_ROLL_S = 0.7
+#: Session seconds of what is planted: a slow wave in every channel's LF band, and a burst at 2 kHz on two in the AP.
+EVENTS = (3.2, 7.7, 10.9)
+BURST = [70, 71]
+#: Session seconds of what the second probe missed.
+GAP = (5.0, 5.2)
+
+
+def _probe_s(session_s, stream: str):
+    """Seconds of the probe's file at session time, as the generator's clocks have it."""
+    return (np.asarray(session_s) * (1 + NI_PPM * 1e-6) + PRE_ROLL_S) * (1 + PPM[stream] * 1e-6)
+
+
+def _planted_run(directory: Path, stream: str, serial: str) -> None:
+    """The events on that probe's own clock, in files as long as the generator's and with their wave."""
+    (meta,) = directory.glob(f"*_{stream}.ap.meta")
+    for band, rate_hz, bit_uv in (("ap", AP_HZ, AP_BIT_UV), ("lf", LF_HZ, LF_BIT_UV)):
+        (old,) = directory.glob(f"*_{stream}.{band}.bin")
+        n_saved = next(int(line.partition("=")[2]) for line in old.with_suffix(".meta").read_text().splitlines()
+                       if line.startswith("nSavedChans="))
+        sync = np.fromfile(old, dtype="<i2").reshape(-1, n_saved)[:, -1]
+        t = np.arange(len(sync)) / rate_hz
+        uv = _brain(rate_hz, len(sync) / rate_hz + 1)[:len(sync)]
+        for at in _probe_s(EVENTS, stream):
+            if band == "lf":
+                uv += 4000 * np.exp(-((t - at) / 0.005) ** 2 / 2)[:, None]
+            else:
+                burst = 400 * np.sin(2 * np.pi * 2000 * (t - at)) * np.exp(-((t - at) / 0.003) ** 2 / 2)
+                uv[:, BURST] += burst[:, None]
+        if stream == "imec1":
+            first, last = np.round(_probe_s(GAP, stream) * rate_hz).astype(int)
+            uv[first:last] = 0
+        path = write_band(directory, meta.name.removesuffix(".ap.meta"), np.round(uv / bit_uv).astype(np.int16), band,
+                          saved=np.arange(N), imDatPrb_sn=serial, imro=imro_1(banks=BANKS))
+        np.memmap(path, dtype="<i2", mode="r+").reshape(-1, N + 1)[:, -1] = sync
+
+
+def _recorded(tmp_path_factory, write, probes=1, **said):
+    """`(key, serials)` of a landed session whose probes `write` recorded."""
+    session, serials = new_animal().session(), [new_serial() for _ in range(probes)]
+
+    def mutate(directory: Path) -> None:
+        for number, serial in enumerate(serials):
+            write(directory, f"imec{number}", serial)
+
+    _recipe, key = _session(
+        tmp_path_factory, mutate, subject=session.subject, session_id=session.session_id,
+        session_datetime=session.session_datetime, runs=True, probe_serial=serials[0],
+        extra_probes=[{"serial": serial} for serial in serials[1:]], **said)
+    return key, serials
+
+
+@pytest.fixture(scope="module")
+def sessions(dj_conn, prefix, tmp_path_factory):
+    """Each `(key, serials)`, after the pass that placed its probes. Deleted when the module ends."""
+    from wl_xsavefile import daemon
+    from wl_xsavefile.schema import pipeline
+    from wl_xsavefile.synth.recipe import SyncWaveSpec
+
+    def without_lf(directory: Path, stream: str, serial: str) -> None:
+        _write(directory, stream, serial)
+        _no_lf(directory)
+
+    daemon.activate_all(prefix=prefix)
+    made = {
+        "clocks": _recorded(tmp_path_factory, _planted_run, probes=2, system_drift_ppm=[["spikeglx", NI_PPM]],
+                            sync_wave=SyncWaveSpec(probe_drift_ppm=(PPM["imec0"], PPM["imec1"]))),
+        "one": _recorded(tmp_path_factory, _write), "no_lf": _recorded(tmp_path_factory, without_lf),
+        "swapped": _recorded(tmp_path_factory, _write, probes=2),
+    }
+    _pass(prefix, made["one"][0])
+    for key, serials in made.values():
+        _put(key, serials, prefix)
+    report = daemon.run_once(prefix=prefix)
+    mine = [error for error in report["errors"] if error.startswith("Signal: ")
+            or any(key["subject"] in error for key, _serials in made.values())]
+    assert not mine, mine
+    yield made
+    for key, _serials in made.values():
+        (pipeline.Session & key).delete(prompt=False)
+
+
+@pytest.fixture
+def one(sessions):
+    """The session "one", as it was afterwards: no choice, and the default rows alone, with their signals and no other
+    file."""
+    from wl_xsavefile.schema import ephys
+
+    key, _serials = sessions["one"]
+    yield key
+    if chosen := (ephys.PreprocessingChoice & key).keys():
+        (ephys.Preprocessing & chosen).delete(prompt=False)
+        (ephys.PreprocessingChoice & chosen).delete(prompt=False)
+    ephys.Preprocessing.populate(key)
+    ephys.Signal.populate(key)
+    for left in set(_files(key)) - {ephys.signal_path(row) for row in _rows(key)}:
+        left.unlink()
+
+
+def _rows(key, **where) -> list[dict]:
+    from wl_xsavefile.schema import ephys
+
+    return (ephys.Signal & key & where).to_dicts(order_by=("insertion_number", "kind", "paramset_idx", "signal_idx"))
+
+
+def _made(key, **where) -> list[dict]:
+    """`_rows`, of which there are some."""
+    rows = _rows(key, **where)
+    assert rows
+    return rows
+
+
+def _where(row) -> dict:
+    from wl_xsavefile.schema import ephys
+
+    return {name: row[name] for name in ephys.Signal.primary_key}
+
+
+def _signals_folder(key) -> Path:
+    from wl_xsavefile.schema import ephys
+
+    return ephys.signals_dir(_folder(key).parent)
+
+
+def _files(key) -> list[Path]:
+    return sorted(path for path in _signals_folder(key).rglob("*") if path.is_file())
+
+
+# -- what is made ----------------------------------------------------------------------------------------------------
+
+
+def test_every_probe_has_both_signals_after_the_pass_that_placed_it(sessions):
+    from wl_xsavefile.contracts.done import blake3_file
+    from wl_xsavefile.schema import ephys
+
+    key = sessions["clocks"][0]
+    rows = _rows(key)
+    assert [(row["insertion_number"], row["kind"], row["paramset_type"], row["signal_type"], row["stream"])
+            for row in rows] == [
+        (number, kind, f"preprocessing_{band}", kind, f"imec{number - 1}")
+        for number in (1, 2) for kind, band in (("lfp", "lf"), ("mua", "ap"))]
+    for row in rows:
+        assert row["problem"] == "" and row["rate_hz"] == {"lfp": 500.0, "mua": 1000.0}[row["kind"]]
+        assert row["early_ms"] == pytest.approx({"lfp": 1.13, "mua": 0.74}[row["kind"]], abs=0.01)
+        path = ephys.signal_path(row)
+        assert blake3_file(path) == row["digest"] and path.stat().st_size == row["n_bytes"]
+        with ephys.open_signal(row) as signal:
+            assert len(signal) == row["n_samples"]
+            assert signal.attrs["scale_uv"] == row["scale_uv"] and signal.attrs["edge_ms"] == row["edge_ms"]
+            assert signal.attrs["rate_hz"] == row["rate_hz"] and signal.attrs["clock_method"] == "wave"
+            assert signal.attrs["software"] == f"SpikeInterface {spikeinterface.__version__}"
+            assert sorted(signal.electrodes) == _on(range(N))
+            said = json.loads(signal.attrs["parameters"])
+            assert said["reference_mode"] == ("none" if row["kind"] == "lfp" else "global_cmr")
+            assert (f"{row['kind']}_rate_hz") in said
+    assert _files(key) == sorted(ephys.signal_path(row) for row in rows)
+
+
+def test_the_files_are_beside_the_sessions_folder_and_not_in_it(sessions):
+    """Archiving copies that folder whole, and freeing refuses a file in it that the archive lacks."""
+    for key, _serials in sessions.values():
+        session_dir = _folder(key).parent
+        assert _signals_folder(key).parent == session_dir.parent
+        assert not list(session_dir.rglob("*.h5"))
+
+
+@pytest.mark.parametrize("number", [1, 2])
+def test_each_sample_is_at_its_session_time_by_its_own_probes_clock(sessions, number):
+    from wl_xsavefile.schema import ephys
+
+    stream = f"imec{number - 1}"
+    for row in _made(sessions["clocks"][0], insertion_number=number):
+        rate_hz = LF_HZ if row["kind"] == "lfp" else AP_HZ
+        with ephys.open_signal(row) as signal:
+            at, sample = signal.times(slice(None)), signal.samples(slice(None))
+        np.testing.assert_allclose(_probe_s(at, stream), sample / rate_hz, atol=5e-5)
+        assert np.all(sample % (5 if row["kind"] == "lfp" else 30) == 0) and sample[0] == 0
+
+
+@pytest.mark.parametrize("number", [1, 2])
+def test_what_was_planted_is_found_at_its_session_time_in_both_signals(sessions, number):
+    from wl_xsavefile.schema import ephys
+
+    where = _on([BURST[0]])[0]
+    for row in _made(sessions["clocks"][0], insertion_number=number):
+        half_s = 0.02 if row["kind"] == "lfp" else 0.012
+        with ephys.open_signal(row) as signal:
+            t = signal.times(slice(None))
+            column = signal.electrodes.tolist().index(where)
+            uv = signal.read([column], slice(None))[:, 0]
+        for event in EVENTS:
+            near = np.abs(t - event) < half_s
+            weight = uv[near] - np.median(uv)
+            assert weight.max() > 5 * np.std(uv[(t > 1) & (t < 3)])
+            assert np.sum(weight * t[near]) / weight.sum() == pytest.approx(event, abs=5e-4)
+
+
+def test_what_a_probe_missed_is_a_gap_in_both_its_signals_and_in_no_other(sessions):
+    from wl_xsavefile.schema import ephys
+
+    for row in _made(sessions["clocks"][0]):
+        gaps = (ephys.Signal.Gap & _where(row)).to_dicts(order_by="start_s")
+        with ephys.open_signal(row) as signal:
+            t = signal.times(slice(None))
+            assert [(gap["start_s"], gap["stop_s"]) for gap in gaps] == [tuple(gap) for gap in signal.gaps]
+        if row["insertion_number"] == 1:
+            assert gaps == [] and np.diff(t).max() < 2.1e-3
+            continue
+        (gap,) = gaps
+        assert (gap["start_s"], gap["stop_s"]) == pytest.approx(GAP, abs=5e-4)
+        edge_s, step = row["edge_ms"] / 1000, 1 / row["rate_hz"]
+        (k,) = np.flatnonzero(np.diff(t) > 2.1 * step)
+        assert 0 <= GAP[0] - edge_s - t[k] < step + 5e-4 and 0 <= t[k + 1] - GAP[1] - edge_s < step + 5e-4
+
+
+def test_the_values_are_those_of_the_filtered_recording(sessions):
+    from wl_xsavefile.ephys.params import SignalParams
+    from wl_xsavefile.ephys.signals import pieces, plan
+    from wl_xsavefile.schema import ephys
+
+    for row in _made(sessions["one"][0]):
+        recording = ephys.filtered_recording(row)
+        kept = plan(recording.get_num_samples(), recording.get_sampling_frequency(), row["kind"], SignalParams(),
+                    np.empty((0, 2)))
+        expected = np.concatenate([uv for _part, uv in pieces(recording, row["kind"], SignalParams(), kept)])
+        with ephys.open_signal(row) as signal:
+            np.testing.assert_allclose(signal.read(slice(None), slice(None)), expected, atol=0.51 * row["scale_uv"])
+            assert signal.electrodes.tolist() == recording.get_property("electrode").tolist()
+
+
+def test_a_second_pass_adds_nothing(sessions, prefix):
+    before = _rows(sessions["one"][0]), _files(sessions["one"][0])
+    _pass(prefix, sessions["one"][0])
+    assert (_rows(sessions["one"][0]), _files(sessions["one"][0])) == before
+
+
+def test_a_band_that_cannot_be_filtered_has_no_signal_and_says_why(sessions):
+    """Without its LF file a Neuropixels 1.0 has no LFP, and its MUA is as good as any."""
+    from wl_xsavefile.schema import ephys
+
+    lfp, mua = _rows(sessions["no_lf"][0])
+    assert "the LF file is gone" in lfp["problem"] and (lfp["path"], lfp["n_samples"], lfp["digest"]) == (None,) * 3
+    assert mua["problem"] == "" and _files(sessions["no_lf"][0]) == [ephys.signal_path(mua)]
+    for asked in (ephys.open_signal, ephys.signal_path):
+        with pytest.raises(ValueError, match="the LF file is gone"):
+            asked(lfp)
+
+
+# -- which one holds -------------------------------------------------------------------------------------------------
+
+
+def test_the_signals_wanted_are_those_of_the_filters_that_hold(sessions):
+    """The table asks for them all at once, `held_preprocessing` for one probe: they must not differ."""
+    from wl_xsavefile.schema import ephys
+
+    for key, _serials in sessions.values():
+        for segment in (ephys.SegmentConfig & key).keys():
+            for band, kind in (("lf", "lfp"), ("ap", "mua")):
+                held = ephys.held_preprocessing(segment, band)
+                (found,) = (ephys._holding() & segment & {"paramset_type": f"preprocessing_{band}"}).keys()
+                assert found == held
+                (row,) = _rows(segment, kind=kind)
+                assert ephys.held_signal(segment, kind) == _where(row)
+
+
+def test_a_persons_choice_makes_a_second_signal_that_holds_and_keeps_the_first(one, prefix):
+    from wl_xsavefile.schema import ephys
+
+    segment = _segment(one)
+    (before,) = _rows(one, kind="mua")
+    chosen = ephys.choose_preprocessing(segment, "ap", {"labels": {7: "dead"}, "reference_mode": "none"})
+    # It is the one asked for from now on, though it is not made yet.
+    held = ephys.held_signal(segment, "mua")
+    assert {name: held[name] for name in chosen} == chosen and not ephys.Signal & held
+    assert ephys.signals_waiting(one) == (0, 0)  # its filters come first, and `bands_waiting` waits for those
+    _pass(prefix, one)
+    first, second = _rows(one, kind="mua")
+    assert first == before and _where(second) == held == ephys.held_signal(segment, "mua")
+    assert first["digest"] != second["digest"] and len(_files(one)) == 3
+    assert ephys.held_signal(segment, "lfp") == _where(_rows(one, kind="lfp")[0])
+    # The first set chosen again: nothing is to be made, and the newest choice holds, not the newest row.
+    ephys.choose_preprocessing(segment, "ap", {})
+    assert ephys.held_signal(segment, "mua") == _where(first) and ephys.signals_waiting(one) == (0, 0)
+    ephys.choose_preprocessing(segment, "ap", {"labels": {7: "dead"}, "reference_mode": "none"})
+    assert ephys.held_signal(segment, "mua") == _where(second)
+    assert not ephys.Signal().key_source & one
+
+
+def test_a_change_of_the_defaults_does_not_touch_a_signal_that_is_made(one, prefix, monkeypatch):
+    """Neither one of the filters', nor one of the signals' own."""
+    from wl_xsavefile.ephys.params import checked
+    from wl_xsavefile.schema import ephys
+
+    segment, before = _segment(one), _rows(one)
+    with monkeypatch.context() as patched:
+        _other_defaults(patched)
+        _pass(prefix, one)
+        assert _rows(one) == before and ephys.signals_waiting(one) == (0, 0)
+    slower = {"lfp": {"lfp_lowpass_hz": 100.0}, "mua": {"mua_lowpass_hz": 200.0}}
+    with monkeypatch.context() as patched:
+        patched.setattr(ephys, "checked", lambda kind, params: checked(kind, {**slower.get(kind, {}), **params}))
+        # Before the new sets are registered, and after.
+        assert ephys.signals_waiting(one) == (0, 0)
+        assert ephys.held_signal(segment, "lfp") == _where(before[0])
+        _pass(prefix, one)
+        assert _rows(one) == before and ephys.held_signal(segment, "lfp") == _where(before[0])
+        # One that was never made is made by the new set.
+        (ephys.Signal & _where(before[0])).delete(prompt=False)
+        assert ephys.signals_waiting(one) == (0, 1)
+        _pass(prefix, one)
+        lfp, mua = _rows(one)
+        assert mua == before[1] and lfp["signal_idx"] > before[0]["signal_idx"]
+        assert lfp["edge_ms"] == pytest.approx(2 * before[0]["edge_ms"], rel=0.05)
+    assert ephys.held_signal(segment, "lfp") == _where(lfp)
+    (ephys.Signal & _where(lfp)).delete(prompt=False)
+
+
+# -- files and disks that fail ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("gone", ["folder", "ap_bin", "lf_meta", "lf_bin"])
+def test_files_that_are_gone_are_waited_for_and_never_recorded(one, tmp_path, gone):
+    """The filters found them, so one that is missing now is a session's folder on its way out."""
+    from wl_xsavefile.schema import ephys
+
+    row = _rows(one)[0 if gone.startswith("lf") else 1]
+    folder = _folder(one)
+    moved = {"folder": folder, "ap_bin": next(folder.glob("*_imec0.ap.bin")),
+             "lf_meta": next(folder.glob("*_imec0.lf.meta")), "lf_bin": next(folder.glob("*_imec0.lf.bin"))}[gone]
+    (ephys.Signal & _where(row)).delete(prompt=False)
+    moved.rename(tmp_path / "away")
+    try:
+        with pytest.raises(FileNotFoundError):
+            ephys.Signal.populate(_where(row))
+        assert not ephys.Signal & _where(row)
+    finally:
+        (tmp_path / "away").rename(moved)
+
+
+def test_a_full_disk_leaves_neither_a_row_nor_a_file_and_is_tried_again(one, prefix, monkeypatch):
+    from wl_xsavefile import daemon
+    from wl_xsavefile.ephys import signal_file
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="mua")
+    ephys.signal_path(row).unlink()
+    (ephys.Signal & _where(row)).delete(prompt=False)
+
+    def full(*_args):
+        raise RuntimeError("Can't write data (errno = 28, error message = 'No space left on device')")
+
+    def errors() -> list[str]:
+        return [error for error in daemon.run_once(prefix=prefix)["errors"] if one["subject"] in error]
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(signal_file, "_stored", full)
+            (said,) = errors()
+        assert "Signal" in said and "No space left" in said
+        assert not ephys.Signal & _where(row) and len(_files(one)) == 1
+        _age(ephys.Signal, one, 58)
+        assert errors() == [] and set(_status(ephys.Signal, one)) == {"error"}
+        _age(ephys.Signal, one, 61)
+        assert errors() == [] and len(_rows(one)) == 2 and _status(ephys.Signal, one) == []
+    finally:
+        _made_again(ephys.Signal, one)
+
+
+def test_a_session_freed_while_a_signal_is_made_gets_neither_the_row_nor_the_file(one, tmp_path, monkeypatch):
+    """Its rows and its folder went when it was freed, and this would be left for good."""
+    from wl_xsavefile.ephys import making
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="lfp")
+    ephys.signal_path(row).unlink()
+    (ephys.Signal & _where(row)).delete(prompt=False)
+    session_dir, write = _folder(one).parent, making.write
+
+    def freed_meanwhile(*args, **said):
+        digest = write(*args, **said)
+        session_dir.rename(tmp_path / "away")
+        return digest
+
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(making, "write", freed_meanwhile)
+            with pytest.raises(FileNotFoundError):
+                ephys.Signal.populate(_where(row))
+    finally:
+        (tmp_path / "away").rename(session_dir)
+    assert not ephys.Signal & _where(row) and len(_files(one)) == 1
+
+
+def test_a_clock_made_again_has_the_signals_made_again(one):
+    """Their times are the old clock's."""
+    from wl_xsavefile.schema import ephys
+
+    assert len(_rows(one)) == 2
+    (ephys.ProbeClock & one).delete(prompt=False)
+    assert _rows(one) == []
+    # Without a clock they wait, and are waited for.
+    ephys.Signal.populate(one)
+    assert _rows(one) == [] and ephys.signals_waiting(one) == (0, 2)
+    ephys.ProbeClock.populate(one)
+    ephys.Signal.populate(one)
+    assert len(_rows(one)) == 2
+
+
+def test_two_probes_corrected_for_each_other_have_their_signals_made_again(sessions, prefix):
+    from wl_xsavefile.schema import ephys
+
+    key, (first, second) = sessions["swapped"]
+    before = {(row["insertion_number"], row["kind"]): row["digest"] for row in _rows(key)}
+    assert len(before) == 4
+    _put(key, [second, first], prefix, seq=2)
+    _pass(prefix, key)
+    rows = _rows(key)
+    assert [row["stream"] for row in rows] == ["imec1", "imec1", "imec0", "imec0"]
+    assert _files(key) == sorted(ephys.signal_path(row) for row in rows)
+    # A link taken back takes its signals along, and their files.
+    _put(key, [first, new_serial()], prefix, seq=3)
+    _pass(prefix, key)
+    rows = _rows(key)
+    assert {row["insertion_number"] for row in rows} == {1}
+    assert _files(key) == sorted(ephys.signal_path(row) for row in rows)
+
+
+# -- freeing scratch -------------------------------------------------------------------------------------------------
+
+
+def _condition(key, prefix):
+    from wl_xsavefile.archive.reclaim import reclaim_conditions
+
+    (found,) = [one for one in reclaim_conditions(key, 0, prefix=prefix).conditions if one.name == "signals_made"]
+    return found
+
+
+def test_freeing_scratch_waits_until_the_signals_are_made(sessions, one, prefix):
+    from wl_xsavefile.schema import ephys
+
+    for done in (one, sessions["no_lf"][0]):
+        assert (_condition(done, prefix).passed, _condition(done, prefix).detail) == (True, "")
+    rows = _rows(one)
+    (ephys.Signal & one).delete(prompt=False)
+    waits = _condition(one, prefix)
+    assert (waits.passed, waits.overridable) == (False, True) and "2 not yet run" in waits.detail
+    assert "failed" not in waits.detail
+    with _standing({ephys.Signal: (_where(rows[0]), "ValueError: no")}):
+        assert "1 failed, 1 not yet run" in _condition(one, prefix).detail
+        ephys.Signal.populate(_where(rows[1]))
+        waits = _condition(one, prefix)
+        assert not waits.passed and waits.detail.endswith(": 1 failed")
+
+
+def test_forgetting_a_sessions_signals_leaves_another_sessions(sessions, one):
+    from wl_xsavefile.schema import ephys
+
+    others = len(_rows(sessions["clocks"][0]))
+    ephys.forget_signals(one)
+    assert _rows(one) == [] and len(_rows(sessions["clocks"][0])) == others == 4
+
+
+def test_a_restored_session_has_its_signals_made_again(one, prefix):
+    """Its rows went with the files when it was freed. No pass reads it until it is back."""
+    import shutil
+
+    from tests.schema.test_daemon_skips_freed_sessions import _freed, _restored
+    from wl_xsavefile.schema import archive, ephys
+
+    before = [(row["kind"], row["digest"]) for row in _rows(one)]
+    ephys.forget_signals(one)
+    shutil.rmtree(_signals_folder(one))
+    _freed(one, 10, prefix)
+    try:
+        _pass(prefix, one)
+        assert _rows(one) == [] and not _signals_folder(one).exists()
+        _restored(one, 11, prefix)
+        _pass(prefix, one)
+        assert [(row["kind"], row["digest"]) for row in _rows(one)] == before
+    finally:
+        for table in (archive.ScratchRehydration, archive.ScratchReclamation):
+            (table & one).delete(prompt=False)
+
+
+# -- who hears of it -------------------------------------------------------------------------------------------------
+
+
+def _section(text: str, name: str) -> list[str]:
+    (found,) = [part for part in text.split("\n## ") if part.startswith(name)]
+    return found.splitlines()
+
+
+def test_the_daily_report_names_a_signal_that_cannot_be_made_and_only_for_its_own_reason(
+        sessions, one, prefix, tmp_path):
+    import datetime
+
+    from wl_xsavefile.cli.report import build_report
+    from wl_xsavefile.schema import ephys, ingest
+
+    now = datetime.datetime(2024, 7, 1, 12, tzinfo=datetime.UTC)
+    keys = [key for key, _serials in sessions.values()]
+    for key in keys:
+        ingest.Ingestion.update1({**key, "ingested_at": datetime.datetime(2024, 6, 28)})
+
+    def lines(at=now) -> list[str]:
+        found = _section(build_report(tmp_path, prefix=prefix, now=at), "Signals that were not made")
+        return [line for line in found if any(f"`{key['subject']}`" in line for key in keys)]
+
+    # That a band cannot be filtered is said once, under the probes that cannot be.
+    assert lines() == []
+    (row,) = _rows(one, kind="lfp")
+    ephys.Signal.update1({**_where(row), "problem": "nothing is left"})
+    try:
+        (line,) = lines()
+        assert "LFP" in line and "nothing is left" in line and "insertion 1" in line and row["segment_id"] in line
+        assert lines(now + datetime.timedelta(days=7)) == []
+    finally:
+        ephys.Signal.update1({**_where(row), "problem": ""})
+
+
+def test_the_daily_report_says_that_a_signal_is_tried_again(one, prefix, tmp_path):
+    from wl_xsavefile.cli.report import build_report
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="lfp")
+    (ephys.Signal & _where(row)).delete(prompt=False)
+    with _standing({ephys.Signal: (_where(row), "OSError: [Errno 28] No space left on device")}):
+        found = _section(build_report(tmp_path, prefix=prefix), "Jobs that failed")
+    assert any("Signal is tried again after an hour" in line or "or Signal" in line for line in found)
+
+
+# -- a fault of the recording's own ----------------------------------------------------------------------------------
+
+
+def test_a_recording_that_changed_since_is_a_problem_and_no_folder_of_this_machine_is_in_it(one):
+    """As when half of it was cut off: the file is there, and is not what its header says."""
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="mua")
+    (path,) = _folder(one).glob("*_imec0.ap.bin")
+    whole = path.read_bytes()
+    (ephys.Signal & _where(row)).delete(prompt=False)
+    try:
+        path.write_bytes(whole[:-3])
+        ephys.Signal.populate(_where(row))
+        (found,) = _rows(one, kind="mua")
+        assert path.name in found["problem"] and str(_folder(one)) not in found["problem"] and found["path"] is None
+    finally:
+        path.write_bytes(whole)
+        (ephys.Signal & _where(row)).delete(prompt=False)

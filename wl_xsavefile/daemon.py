@@ -258,14 +258,16 @@ def _computed_tables() -> list:
         timebase.TimingProvenance,
         # Populated on its own, after the link stage: see `_AFTER_THE_LINKS`.
         ephys.Preprocessing,
+        ephys.Signal,
     ]
 
 
 # The stages of `_computed_tables()` that `run_once` leaves until
 # `_link_stage` has run. `Preprocessing` is keyed on `ephys.SegmentConfig`,
 # which that stage writes from this pass's own census, so in the loop with the
-# others a session's bad channels would wait a whole pass.
-_AFTER_THE_LINKS = (ephys.Preprocessing,)
+# others a session's bad channels would wait a whole pass. `Signal` is made of
+# what `Preprocessing` found, so after it.
+_AFTER_THE_LINKS = (ephys.Preprocessing, ephys.Signal)
 
 
 # `dj.Computed` tables deliberately kept OUT of `_computed_tables()`, as
@@ -493,7 +495,8 @@ def register_default_paramsets() -> dict[str, dict[str, int]]:
     existing, so it is the first stage that can be gated shut by an absent
     row without anyone being told. *True when written; since 2026-12-26
     `ephys.Preprocessing` is another, and `ephys` registers its two defaults
-    here. Its three manual tables are as they were.*
+    here. Since 2026-12-27 `ephys.Signal` is a third, with two more, in place
+    of two of the manual tables, which nothing had used.*
 
     **Idempotent, and that is a property of `paramset.register` rather than
     a claim made here**: it is keyed by content hash and returns the
@@ -742,7 +745,7 @@ def reap_stale_jobs(
 #: The tables whose jobs are tried again after a fault of the machine. They read whole raw files, over a share that can
 #: drop out, and nothing they would write is lost by another try. In every other table a job that failed waits for a
 #: person, as it always has.
-_TRIED_AGAIN = (ephys.ProbeClock, ephys.Preprocessing)
+_TRIED_AGAIN = (ephys.ProbeClock, ephys.Preprocessing, ephys.Signal)
 _TRY_AGAIN_AFTER_S = 60 * 60
 #: OSError and those of its kind that Python itself raises, by the name DataJoint stores in front of the message.
 _OS_ERRORS = frozenset(

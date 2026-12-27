@@ -57,8 +57,8 @@ class PreprocessingLfParams(_Preprocessing):
     psd_hf_threshold: float = Field(default=1.4, gt=0)
 
 
-#: The most of its rate that a signal's low-pass may be, which the design's two are. Above half the rate everything comes
-#: back at a false frequency, and the filter takes some of the width to close.
+#: The most of its rate that a signal's low-pass may be, which the design's two are. Above half the rate everything
+#: comes back at a false frequency, and the filter takes some of the width to close.
 _LOWPASS_SHARE = 0.4
 
 
@@ -68,7 +68,8 @@ class _Signal(BaseModel):
 
 def _fits(name: str, lowpass_hz: float, rate_hz: float) -> None:
     if lowpass_hz > _LOWPASS_SHARE * rate_hz:
-        raise ValueError(f"{name} is {lowpass_hz:g} Hz, more than {_LOWPASS_SHARE:g} of the {rate_hz:g} Hz it is kept at")
+        raise ValueError(f"{name} is {lowpass_hz:g} Hz, more than {_LOWPASS_SHARE:g} of the {rate_hz:g} Hz it is "
+                         "kept at")
 
 
 class LfpParams(_Signal):

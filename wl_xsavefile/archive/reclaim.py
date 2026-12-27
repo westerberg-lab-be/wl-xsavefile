@@ -113,7 +113,7 @@ def reclaim_conditions(
     expected_file_count: int,
     prefix: str = DEFAULT_PREFIX,
 ) -> Predicate:
-    """The eight conditions, evaluated against recorded facts, and whether the session is forced.
+    """The nine conditions, evaluated against recorded facts, and whether the session is forced.
 
     `expected_file_count` is how many files the session's DONE markers name.
     Passed in rather than counted here so this module reads no filesystem:
@@ -139,6 +139,8 @@ def reclaim_conditions(
     failed, not_run = ephys.bands_waiting(session_key)
     unplaced = ephys.probes_without_a_place(session_key)
     waits = [f"{n} {what}" for n, what in ((failed, "failed"), (not_run, "not yet run")) if n]
+    failed, not_run = ephys.signals_waiting(session_key)
+    unmade = [f"{n} {what}" for n, what in ((failed, "failed"), (not_run, "not yet run")) if n]
     looked_for = []
     if waits:
         looked_for.append("ephys.Preprocessing, which reads the raw files, is not done with its probes' bands: "
@@ -268,6 +270,18 @@ def reclaim_conditions(
                 "bad_channels_looked_for",
                 not waits,
                 "; ".join(looked_for),
+                overridable=True,
+            ),
+            # As for the bad channels, and for the same reason: the LFP and the
+            # MUA are made from the raw files. Their own files go with the
+            # scratch copy (`archive/scratch.py::free_session`), so what
+            # needs them has to have been made before; that is for the piece
+            # that puts them in the NWB file.
+            Condition(
+                "signals_made",
+                not unmade,
+                "ephys.Signal, which reads the raw files, is not done with its probes' LFP and MUA: "
+                + ", ".join(unmade) if unmade else "",
                 overridable=True,
             ),
             # The requester's position is that reclamation follows the

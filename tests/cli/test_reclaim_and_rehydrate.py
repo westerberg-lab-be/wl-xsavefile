@@ -219,6 +219,101 @@ def test_a_forced_verified_session_is_freed_and_recorded(landed, prefix):
     assert _published(nas_root, key, session_dir).exists()  # the archive is untouched
 
 
+def _with_a_signal(session_dir, key) -> Path:
+    """The session's folder of signals, with a file in it and the row that names the file. Planted: this recording has
+    too few channels for the filters."""
+    from tests.identities import new_serial
+    from wl_xsavefile.schema import core, ephys, paramset
+
+    ephys.register_default_paramsets()
+    core.Segment.populate({**key, "system": "spikeglx"})
+    segment = (core.Segment & key & {"system": "spikeglx"}).keys()[0]
+    serial, where = new_serial(), {**key, "insertion_number": 1}
+    ephys.register_probe_type("NP1000")
+    ephys.Probe.insert1({"probe_serial": serial, "probe_type": "NP1000"})
+    ephys.ProbeInsertion.insert1({**where, "probe_serial": serial})
+    ephys.SegmentConfig.insert1({**where, **segment, "probe_type": "NP1000",
+                                 "electrode_config_hash": ephys.register_electrode_config("NP1000", [0, 1, 2, 3])})
+    now = datetime.datetime(2027, 5, 1)
+    looked = {**where, **segment, "paramset_type": "preprocessing_lf",
+              "paramset_idx": paramset.register("preprocessing_lf", {})}
+    ephys.Preprocessing.insert1({**looked, "band": "lf", "software": "", "by_default": True, "looked_at": now},
+                                allow_direct_insert=True)
+    folder = ephys.signals_dir(session_dir)
+    (folder / "spikeglx").mkdir(parents=True)
+    (folder / "spikeglx" / "a.h5").write_bytes(b"signal")
+    made = {**looked, "signal_type": "lfp", "signal_idx": paramset.register("lfp", {})}
+    ephys.Signal.insert1({**made, "kind": "lfp", "path": "spikeglx/a.h5", "made_at": now}, allow_direct_insert=True)
+    ephys.Signal.Gap.insert1({**made, "start_s": 1.0, "stop_s": 2.0}, allow_direct_insert=True)
+    return folder
+
+
+def test_freeing_takes_the_signals_and_their_rows_along(landed, prefix, capsys):
+    """They were made from what is freed, and are made again when it is back. The filters' rows stay."""
+    from wl_xsavefile.schema import archive, ephys
+
+    session_dir, key, nas_root = _ready(landed, "rhsig1", prefix)
+    size = sum(len(b) for b in _files(session_dir).values())
+    folder = _with_a_signal(session_dir, key)
+    capsys.readouterr()
+
+    assert _reclaim(session_dir, nas_root, prefix) == 0
+
+    assert f"would free {size + 6} bytes" in capsys.readouterr().out
+    assert (archive.ScratchReclamation & key).fetch1("bytes_freed") == size + 6
+    assert not session_dir.exists() and not folder.exists()
+    assert not ephys.Signal & key and not ephys.Signal.Gap & key and ephys.Preprocessing & key
+    # The folder is no session to the watcher, before or after, and restoring needs nothing of it.
+    assert _rehydrate(session_dir, nas_root, prefix) == 0
+    assert sum(len(b) for b in _files(session_dir).values()) == size and not folder.exists()
+
+
+@pytest.mark.parametrize("why", ["refused", "commit"])
+def test_a_freeing_that_does_not_happen_leaves_the_signals(landed, prefix, why):
+    from wl_xsavefile.schema import ephys
+
+    session_dir, key, nas_root = _ready(landed, f"rhsig{why[:3]}", prefix)
+    folder = _with_a_signal(session_dir, key)
+    if why == "refused":
+        (session_dir / "late-notes.txt").write_text("added after archiving\n")
+        assert _reclaim(session_dir, nas_root, prefix) == 1
+    else:
+        with _commit_fails_after_the_body():
+            assert _reclaim(session_dir, nas_root, prefix) == 1
+    assert session_dir.is_dir() and _files(folder) == {"spikeglx/a.h5": b"signal"}
+    assert ephys.Signal & key and ephys.Signal.Gap & key
+
+
+def test_signals_that_could_not_be_removed_are_named(landed, prefix, capsys):
+    from wl_xsavefile.archive import scratch
+
+    session_dir, key, nas_root = _ready(landed, "rhsig4", prefix)
+    folder = _with_a_signal(session_dir, key)
+    remove = shutil.rmtree
+
+    def refused(path, *args, **said):
+        if Path(path) == folder:
+            raise PermissionError(13, "Permission denied", str(path))
+        remove(path, *args, **said)
+
+    capsys.readouterr()
+    with patch.object(scratch.shutil, "rmtree", refused):
+        assert _reclaim(session_dir, nas_root, prefix) == 1
+    said = capsys.readouterr().out
+    assert f"{session_dir} is not present" in said and f"{folder} is left over" in said
+
+
+def test_a_folder_of_signals_is_no_session_to_the_watcher(landed, prefix):
+    from wl_xsavefile.ingest.watcher import _candidate_dirs, scan_once
+
+    session_dir, key = landed("rhsig5")
+    _timing(key, prefix, tier="A")
+    folder = _with_a_signal(session_dir, key)
+    assert _candidate_dirs(session_dir.parent) == ([session_dir.resolve()], None)
+    assert list(scan_once(session_dir.parent, prefix=prefix).outcomes) == [str(session_dir)]
+    assert folder.is_dir()
+
+
 def test_reclaim_without_nas_root_refuses_and_frees_nothing(landed, prefix, capsys):
     session_dir, key, _nas_root = _ready(landed, "rhnonas", prefix)
     before = _files(session_dir)
