@@ -585,3 +585,14 @@ ones on GitHub's.
 - **Cost:** one three-hour run on GitHub, 2026-12-27. No probe with a live median was labelled wrongly.
 - **Rule:** set what counts as flat to exactly 0 before it is compared. Test it with planted rounding, one waveform in two
   strengths: independent noise on each channel showed nothing.
+
+## A planted size costs memory in the library that plans its chunks
+
+A test of "the disk has no room for it" planted a signal of 10^15 samples, so that no disk could hold it. hdmf's chunk iterator
+lists its buffers when it is made, at about 43 bytes for each million samples: 1 kB for eight hours of a real signal, and 43 GB
+for that one. The test passed. The kernel then ended the process during the next test, whose planted SIGSEGV looked like the cause.
+
+- **Cost:** one failed full run, 2026-12-27, on a workstation that others were using.
+- **Rule:** give a test of "does not fit" a small full disk (`shutil.disk_usage` replaced), not a giant signal. When a test's
+  worker is gone, read the kernel's log for the process that was ended (`journalctl -k`, "Killed process") before the name of
+  the test that was running. A test that kills its own process checks first that it is not the one that runs pytest.

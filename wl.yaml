@@ -514,8 +514,10 @@ learnings:
       library with a function that raises proves nothing about the library;
       and a file's list of gaps made from what was lost, which said nothing
       of the values left out beside it, so make it from the values there;
-      and a filter leaving rounding of a flat channel that differs between
-      processors, so a flat channel is set to 0 before any comparison.
+      a filter leaving rounding of a flat channel that differs between
+      processors, so a flat channel is set to 0 before any comparison;
+      and a signal planted larger than any disk taking 43 GB in the
+      library that plans its chunks, so plant a small full disk.
 
 tools:
   - name: kiosk-lane-whole-lines
