@@ -132,7 +132,7 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
     problems = list(dict.fromkeys(one.problem for one in found if one.problem))
     reason = "; ".join(problems)
     pieces, used, abouts, spans = [], [], [], []
-    held, causes = [], []  # the first and last time of each run of values, and what may have been lost and why
+    held, causes = [], []  # the first and last time of each run of values, and what failed
     electrodes: tuple[int, ...] = ()
     for one in found:
         if one.problem:
@@ -140,7 +140,6 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
             continue
         with open_signal(one.path, one.digest) as signal:
             lost = signal.gaps.tolist()
-            causes += [(*gap, "not_recorded") for gap in lost]
             parts = cut(signal.time_s, blocks)
             if not parts:
                 continue
@@ -168,7 +167,8 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
     if filters is None or len(rates) > 1:
         return SignalPart(kind, probe, "failed", "its SpikeGLX files were not all filtered alike")
     rate_hz = rates.pop()
-    gaps = _empty(held, causes + _unrecorded(found), blocks, 1 / rate_hz)
+    between = [(before.stop_s, after.start_s, "between_segments") for before, after in zip(found, found[1:])]
+    gaps = _empty(held, causes + between, blocks, 1 / rate_hz)
     # A probe is as well timed as the worst of its files.
     worst = [about for about in abouts if about["clock_method"] == "header"] or abouts[:1]
     return SignalPart(
@@ -194,13 +194,6 @@ def _runs(times: Sequence[float], part: slice, lost: Iterable[Sequence[float]]) 
     yield float(times[first]), float(times[part.stop - 1])
 
 
-def _unrecorded(found: Sequence[Found]) -> list[tuple[float, float, str]]:
-    """What no segment covers."""
-    return [(float("-inf"), found[0].start_s, "not_recorded"),
-            *((before.stop_s, after.start_s, "between_segments") for before, after in zip(found, found[1:])),
-            (found[-1].stop_s, float("inf"), "not_recorded")]
-
-
 #: How much longer than its period, as a part of it, the distance of two values is at least where one is missing between
 #: them. A probe's clock is off by far less, and so is what a time loses in rounding.
 _LONGER = 1e-3
@@ -212,7 +205,7 @@ def _empty(held: Sequence[tuple[float, float]], causes: Sequence[tuple[float, fl
     block's edge where there is none. `held` are the runs of values, in the order of time.
 
     So it has what was left out within `edge_ms` of samples that were lost too, and what was lost on both sides of too
-    little to keep is one stretch. Of several causes it says the first of `GAPS_FIRST`."""
+    little to keep is one stretch. Of several causes it says the first of `GAPS_FIRST`, and without one `not_recorded`."""
     firsts = [first for first, _last in held]
     starts, stops = (np.array([cause[side] for cause in causes]) for side in (0, 1))
     whys = np.array([cause[2] for cause in causes])
@@ -225,7 +218,6 @@ def _empty(held: Sequence[tuple[float, float]], causes: Sequence[tuple[float, fl
         for k, (start_s, stop_s) in enumerate(zip(begins, ends)):
             if stop_s - start_s > (_LONGER if k else 1 + _LONGER) * period_s:
                 met = set(whys[(starts < stop_s) & (stops > start_s)].tolist())
-                # None is met where what was lost lies outside the block, and only values beside it inside.
                 out.append((start_s, stop_s, next((why for why in GAPS_FIRST if why in met), "not_recorded")))
     return out
 
