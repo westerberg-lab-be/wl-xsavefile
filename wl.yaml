@@ -407,8 +407,9 @@ status:
   # Was `b2d9da30` until the NI lines' and storage part 3's merges `c954ff8e` on 2026-12-26.
   # Was `c954ff8e` until the old names' removal and the probe clocks `4cc61cce` on 2026-12-26.
   # Was `4cc61cce` until reading and filtering `592dbd4f` on 2026-12-27.
+  # Was `592dbd4f` until LFP and MUA `3205c08e` on 2026-12-27.
   # Quoted: an all-digit SHA is otherwise read by YAML as an integer.
-  describes: "592dbd4f"
+  describes: "3205c08e"
 
 learnings:
   - at: docs/learnings.md
@@ -506,7 +507,9 @@ learnings:
       merge that adds database tests; and HDF5 killing the process on a full
       disk, so free space is checked first and the file is written in a
       process of its own (archive/room.py), while a test that replaces the
-      library with a function that raises proves nothing about the library.
+      library with a function that raises proves nothing about the library;
+      and a filter leaving rounding of a flat channel that differs between
+      processors, so a flat channel is set to 0 before any comparison.
 
 tools:
   - name: kiosk-lane-whole-lines
