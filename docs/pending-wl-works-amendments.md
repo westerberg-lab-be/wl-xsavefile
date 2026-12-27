@@ -24,7 +24,8 @@ batches are closed; their records are kept below, because
   or taken out, by the times you hold, is left out, as the sorting leaves it out. Correcting the time and asking for the file
   again brings it back.
 - **A signal that failed and is made later doesn't reach a file already written.** `GET /sessions` then says `present` where that
-  file's description says `failed` or `partial`. The remedy is a new request for the file.
+  file's description says `failed` or `partial`. The remedy is a replacement, a canonical request
+  with `selection.supersedes_activation_id`; without that, a new request gives the old file's activation back.
 
 ---
 

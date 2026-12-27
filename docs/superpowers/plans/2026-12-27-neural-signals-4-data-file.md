@@ -141,7 +141,7 @@ all, as today. The two share the job tables, so no key is made twice.
 ### Task 8: Replace a file whose signals were made since
 
 Not built, and not part of this branch's merge. Design section 5: a signal that failed when a file was written, and is made later,
-has the file replaced as a correction is. Today only a new request does that.
+has the file replaced as a correction is. Today only a replacement (`supersedes_activation_id`) does that.
 
 - [ ] A written file is stale when a signal it lacks (`failed`, or a part of a `partial`) is held as made now. The correction stage
   builds it again and puts it in the old one's place, by the same history and the same notice in `GET /nwb`.

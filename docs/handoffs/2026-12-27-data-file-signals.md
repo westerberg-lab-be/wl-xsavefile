@@ -260,8 +260,9 @@ process gathered the samples and holds them, and the second writes the file. Gig
   the minute in which the last run ended, or later, leaves nothing out. One written a minute or more too early does. A later way:
   cut at the written minute less a margin, instead of leaving the run out.
 - **A `failed` signal that is made later doesn't reach a file already written.** Design section 5 says it is replaced as a
-  correction is, and that is not built (the plan's Task 8). The remedy is to ask for the file again: a new request with
-  another idempotency key builds a new file from the signals as they are then.
+  correction is, and that is not built (the plan's Task 8). The remedy is a replacement: a canonical request whose
+  `selection` has `supersedes_activation_id`, the activation of the file that lacks it. It builds a new file from the signals as
+  they are then. A new request without that only gives the old file's activation back.
 - **Freeing scratch does not ask whether a file has copied its signals.** It waits for the signals to be made, and for the
   published file as before. A file built after a session was freed waits until the session is restored.
 - **An Intan's signals cannot come yet**: nothing places an Intan's channels on electrodes, so it is `not_placed` or `stimulated`.
