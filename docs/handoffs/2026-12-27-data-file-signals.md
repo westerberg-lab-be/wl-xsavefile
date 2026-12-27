@@ -191,6 +191,30 @@ One hour of one probe's MUA, 384 channels of noise: 2.8 GB of numbers, 1.6 GB as
   whole file to change four texts in it.
 - Each signal file on scratch is read once whole when the file is gathered, to compare its digest.
 
+### With eight hours of eye samples, writing goes over 2 GB
+
+Made-up samples of both eyes at 500 a second, the eye tracker's rate, without a database or a probe (2026-12-27). An event is a
+row of a detector's table. 7.5 a second in each of 18 tables is an assumption on the high side, not a measurement. The first
+process gathered the samples and holds them, and the second writes the file. Gigabytes at the most:
+
+| Hours | Tracker | Events a second in each table | First process | Second process | File |
+|---|---|---|---|---|---|
+| 8 | OpenIris | none | 2.8 | 4.1 | 0.95 |
+| 8 | wl-xeyes | none | 2.4 | 4.5 | 1.1 |
+| 1 | OpenIris | 7.5 | 1.0 | 1.4 | 0.2 |
+| 8 | OpenIris | 7.5 | 6.2 | 9.2 | 1.55 |
+| 8 | wl-xeyes | 7.5 | 6.5 | 9.5 | 1.7 |
+
+- The first process's numbers have the making up of the samples in them, and not a real session's gathering, which wasn't measured.
+- **The events are the largest part**, about 4 GB in each process, since each is a dict. As one array for each column, the same
+  3.9 million rows are 0.5 GB (calculated).
+- Two smaller cures, tried on the samples without events and not built: the pupil gathered in float32 and the polar gaze worked
+  out in stretches give 2.6 GB in the second process; the pupil handed over as a file as well gives 2.5 GB, of which up to 0.6 GB
+  is the file itself, which the system can drop. Neither is enough.
+- **The smallest cure that is**: gather each detector's events as columns, and hand all samples over in a file on scratch, which
+  the second process writes a stretch at a time, as it does the neural signals (0.53 GB above). The first process can then let its
+  samples go. What the file holds stays the same, so it needs no new layout. Not built.
+
 ## Chosen on the way, and what each costs if wrong
 
 - **A SpikeGLX file whose signal failed is a gap** (`why` `failed`, and the words in `reason`) where another file of the same
@@ -227,6 +251,6 @@ One hour of one probe's MUA, 384 channels of noise: 2.8 GB of numbers, 1.6 GB as
 - **An Intan's signals cannot come yet**: nothing places an Intan's channels on electrodes, so it is `not_placed` or `stimulated`.
 - **Only the writing is in a process of its own.** Gathering, the checksums and inspecting are in the daemon's, and it does
   nothing else meanwhile. Plan Task 6 is that. What was gathered is in memory twice while the file is written, once in each
-  process: with hours of eye samples, that is the larger part.
+  process: see the eye samples above.
 - **No real recording has been through it.** Times and memory are of made noise, for one probe, and no file of 8 hours and 4
   probes was written whole.
