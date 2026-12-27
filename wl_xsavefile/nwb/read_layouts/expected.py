@@ -7,7 +7,9 @@ of each table as the reader returns it: its columns in order, floats to 9
 significant digits (NaN as `"nan"`), text as read. `compare` names each table
 whose count or digest moved. A table is named as `NwbSession` holds it:
 `runs`, `trials`, ..., `agreement`, `detections/<detector>/<trace>`,
-`sources/<detector>`, `validity/<eye>`.
+`sources/<detector>`, `validity/<eye>`, `signals/<group>/<lfp or mua>`, and
+`signal_gaps` and `signal_electrodes` of the same. `samples` digests the
+signals' own samples, which a session does not hold.
 
 Imports only the standard library and NumPy."""
 
@@ -48,7 +50,35 @@ def tables(session) -> dict[str, dict]:
     out.update({f"detections/{detector}/{trace}": table for (detector, trace), table in session.detections.items()})
     out.update({f"sources/{detector}": table for detector, table in session.sources.items()})
     out.update({f"validity/{eye}": table for eye, table in session.validity.items()})
+    for (group, signal), info in session.signals.items():  # none before layout 8
+        name = f"{group}/{signal}"
+        out[f"signals/{name}"] = _said(info)
+        out[f"signal_gaps/{name}"] = info.gaps
+        out[f"signal_electrodes/{name}"] = info.electrodes
     return dict(sorted(out.items()))
+
+
+def _said(info) -> dict:
+    """A signal's row of `neural_signals`, as a table of one row."""
+    row = {field.name: getattr(info, field.name) for field in dataclasses.fields(info)
+           if field.name not in ("gaps", "electrodes")}
+    row["filters"] = json.dumps(row["filters"], sort_keys=True)
+    return {name: np.array([math.nan if value is None else value]) for name, value in row.items()}
+
+
+def samples(session, read) -> dict[str, dict]:
+    """The samples of each signal the file has, in one digest apiece: `read(group, signal)` is `read.read_signal`'s answer."""
+    out = {}
+    for (group, signal), info in sorted(session.signals.items()):
+        if info.has_signal:
+            got = read(group, signal)
+            out[f"{group}/{signal}"] = {"shape": list(got.values.shape), "times": _bytes(got.times),
+                                        "microvolts": _bytes(got.values)}
+    return out
+
+
+def _bytes(values: np.ndarray) -> str:
+    return hashlib.sha256(values.astype(values.dtype.newbyteorder("<")).tobytes()).hexdigest()
 
 
 #: An identity's fields only a kiosk's file sets: left out of the expectation

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+from collections.abc import Sequence
 from pathlib import Path
 
 import h5py
@@ -29,7 +30,7 @@ from wl_xsavefile.nwb.layout import IDENTITY_PATHS, identity_path
 Table = dict[str, np.ndarray]
 
 # Each layout this reader has a branch for.
-_BRANCHES = (1, 2, 3, 4, 5, 6, 7)
+_BRANCHES = (1, 2, 3, 4, 5, 6, 7, 8)
 
 
 class ReadRefused(Exception):
@@ -54,6 +55,16 @@ class ColumnUnknown(ReadRefused):
 
 class KindWrong(ReadRefused):
     """A column, dataset or series is not of the kind its layout declares."""
+
+
+class SignalAbsent(LookupError):
+    """The file has no such LFP or MUA. That is no fault of the file, so this is no `ReadRefused`. `state` is the word
+    `neural_signals` has for it (`failed`, `no_samples`, `sites_differ`, `not_placed`, `stimulated`), or `older_layout`,
+    `no_probe` or `unknown_group`; `reason` says why in words, and may be empty."""
+
+    def __init__(self, named: str, group: str, signal: str, state: str, reason: str):
+        super().__init__(f"{named}: no {signal} of {group}: {state}" + (f" ({reason})" if reason else ""))
+        self.state, self.reason = state, reason
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,9 +114,59 @@ class Series:
 
 
 @dataclasses.dataclass(frozen=True)
+class SignalInfo:
+    """What the file says of one probe's LFP or MUA, without its samples: its row of `neural_signals`, with None for a
+    number it has none of. `electrodes` has the electrode table's row of each column, in the columns' order;
+    `lfp_label` and `lfp_interpolated`, or the MUA's, say what was found of it. `gaps` (`start_s`, `stop_s`, `why`) are all
+    the stretches inside the file's runs that are longer than one sampling period and have no value: from one period after
+    the last value up to the next one. What was lost starts and ends up to `edge_ms` inside such a row.
+
+    `early_ms` is only where a tenth of a sudden step's height shows. Ripple of more than a hundredth of it reaches back as
+    far as `edge_ms`, so `early_ms` is not the limit of an onset."""
+
+    group: str
+    signal: str
+    state: str
+    reason: str
+    series: str
+    sampling_rate_hz: float | None
+    edge_ms: float | None
+    early_ms: float | None
+    filters: tuple[dict, ...]
+    reference: str
+    clock: str
+    clock_method: str
+    clock_reason: str
+    n_samples: int
+    gaps: Table
+    electrodes: Table
+
+    @property
+    def has_signal(self) -> bool:
+        """Whether the file has samples of it, so that `read_signal` gives them: `state` is `present`, or `partial` where
+        one or more of the probe's SpikeGLX files gave none."""
+        return bool(self.series)
+
+
+@dataclasses.dataclass(frozen=True)
+class SignalSamples:
+    """A stretch of an LFP or MUA: `values` in µV, float32, a row per time and a column per channel asked for, whose
+    electrodes are `electrodes`; `times` in session seconds, which jump at a gap; and the gaps the stretch meets."""
+
+    times: np.ndarray
+    values: np.ndarray
+    electrodes: Table
+    gaps: Table
+    layout: int
+
+
+@dataclasses.dataclass(frozen=True)
 class NwbSession:
     """Every table wl-xgameover reads, as plain data. A table the file may lack
-    is None where it does; detections are keyed by (detector, trace)."""
+    is None where it does; detections are keyed by (detector, trace), signals by
+    (electrode group, `lfp` or `mua`). `signals_state` says why there may be
+    none: `older_layout` (1 to 7, which have no place for them), `no_probe`, or
+    `listed`, where each probe has its two and each says its own state."""
 
     layout: int
     identity: FileIdentity
@@ -123,6 +184,8 @@ class NwbSession:
     agreement: Table | None
     validity: dict[str, Table]
     series: dict[str, SeriesInfo]
+    signals: dict[tuple[str, str], SignalInfo] = dataclasses.field(default_factory=dict)
+    signals_state: str = "older_layout"
 
 
 def _named(handle: h5py.File, path: Path) -> str:
@@ -180,6 +243,9 @@ def _branch(number: int):
     if number == 7:
         from wl_xsavefile.nwb.read_layouts import v7
         return v7
+    if number == 8:
+        from wl_xsavefile.nwb.read_layouts import v8
+        return v8
     raise LayoutUnknown(f"layout {number} has no branch")  # unreachable: `_layout` refused it
 
 
@@ -221,3 +287,18 @@ def read_series(path: Path, name: str, start_s: float | None = None, stop_s: flo
     handle, named, _number, branch = _open(path)
     with handle:
         return branch.read_series(handle, named, name, start_s, stop_s)
+
+
+def read_signal(path: Path, group: str, signal: str, channels: Sequence[int] | None = None,
+                start_s: float | None = None, stop_s: float | None = None) -> SignalSamples:
+    """The LFP (`lfp`) or MUA (`mua`) of the probe of electrode group `group`, whole, or its samples at or after `start_s`
+    and before `stop_s` (session seconds). `channels` are column numbers from 0, in the order wanted: positions in
+    `SignalInfo.electrodes`, not the probe's own site numbers. Only what is asked for is read from the disk, so ask for
+    seconds: eight hours of a probe are gigabytes. `SignalAbsent` where the file has none."""
+    if signal not in ("lfp", "mua"):
+        raise ValueError(f"a signal is 'lfp' or 'mua', not {signal!r}")
+    handle, named, number, branch = _open(path)
+    with handle:
+        if not hasattr(branch, "read_signal"):
+            raise SignalAbsent(named, group, signal, "older_layout", f"layout {number} has no LFP or MUA; layout 8 on has them")
+        return branch.read_signal(handle, named, group, signal, channels, start_s, stop_s)

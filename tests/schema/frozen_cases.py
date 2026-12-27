@@ -38,6 +38,9 @@ CASES: dict[str, dict] = {
     "xeyes-relabelled": {"kind": "relabelled", "of": "xeyes", "layout": 4},
     "rewards": {"kind": "rewards", "subject": "frzrew01", "session_id": "2024-02-07_01", "layout": 5},
     "tokens": {"kind": "graft", "source": "token-sample/2026-12-25_00", "session_id": "2026-12-17_01", "layout": 7},
+    "signals": {"kind": "signals", "subject": "frzsig01", "session_id": "2024-02-08_01",
+                "serials": ["18408400011", "18408400022"], "layout": 8},
+    "signals-failed": {"kind": "signals-failed", "of": "signals", "layout": 8},
 }
 
 
@@ -75,6 +78,15 @@ KINDS = {
                "(wl_xsavefile/synth/peripherals.py's REWARD_TRIALS), two runs of 3 and 2 trials: a capped reward, a "
                "trial paying its own reward and an exchange, a pay-out by a person, and a run in debt at -1, stopped by "
                "that person, who is in no text of the file; canonical over montage 1",
+    "signals": "a synthetic session of 6.7 s with two probes that saved eight channels each, on other sites and not in "
+               "their order, recorded first the second insertion and then the first (tests/schema/signal_sessions.py): the LFP "
+               "and MUA of both. By a person's labels the first probe has a dead channel that its neighbours stand in for "
+               "and one without any in reach, a noisy one and one out of the brain; the second missed 0.2 s. SpikeGLX was "
+               "restarted at 4.5 s for 0.1 s, and its second file is too short to be timed by the sync wave. A slow wave "
+               "and a burst are planted at 1.5 s on one channel of each. Canonical over montage 1",
+    "signals-failed": "a second canonical over the same session and montage, after a person called every channel of the "
+                      "first probe dead, so that it has neither signal, and those of the second probe's LFP in the second "
+                      "SpikeGLX file, so that its LFP is partial. Each says why",
 }
 
 
@@ -352,6 +364,59 @@ def _montages(daemon_module, prefix, tmp_path_factory, spec):
     return key
 
 
+def _signals(daemon_module, prefix, tmp_path_factory, case, spec):
+    import dataclasses
+
+    from tests.positions import before_t0, passed, put
+    from tests.schema.signal_sessions import FEW, FIRST, SECOND, landed
+    from tests.schema.test_nwb_probes import _canonical
+    from wl_xsavefile.schema import ephys
+    from wl_xsavefile.synth.recipe import SyntheticTask
+
+    quiet = {"dead": (), "noise": (), "out": (), "events": (1.5,)}
+    # The second probe is on other sites than the first from channel 5 on.
+    second = [1 if channel < 5 else 0 for channel in range(384)]
+    plans = [dataclasses.replace(FIRST, **quiet, events_on=6),
+             dataclasses.replace(SECOND, **quiet, events_on=3, gap=(2.6, 2.8), banks=(second, second))]
+    key, serials = landed(
+        tmp_path_factory, plans, serials=spec["serials"], ni_ppm=18.0, saved=FEW, subject=spec["subject"],
+        session_id=spec["session_id"], session_datetime=_day(spec["session_id"]),
+        blocks=[{"task_type": SyntheticTask.RF_MAP, "n_trials": 2, "trial_duration_s": 3.35}],
+        montages=[{"start_s": 0.0, "end_s": 6.7}],
+        # The first file has the ten edges of the sync wave it takes and the second has not, and the second has the two
+        # seconds that a file needs to be placed.
+        spikeglx_restart={"at_s": 4.5, "gap_s": 0.1})
+    passed(daemon_module, prefix, key)
+    put(key, [{"serial": serial, "insertion_number": number, "inserted_at": before_t0(key)}
+              for number, serial in enumerate(serials[::-1], start=1)], prefix=prefix)
+    passed(daemon_module, prefix, key)
+    # Eight channels are too few to find a bad one among, so a person says what each is.
+    for number, labels in ((1, {}), (2, {4: "dead", 70: "dead", 7: "noise", 8: "out"})):
+        for segment in (ephys.SegmentConfig & key & {"insertion_number": number}).keys():
+            for band in ("ap", "lf"):
+                ephys.choose_preprocessing(segment, band, {"labels": {**dict.fromkeys(FEW, "good"), **labels}})
+    passed(daemon_module, prefix, key)
+    return key, _canonical(daemon_module, prefix, key, f"frozen-{case}", [])
+
+
+def _signals_failed(daemon_module, prefix, case, key, replaced):
+    from tests.positions import passed
+    from tests.schema.signal_sessions import FEW
+    from tests.schema.test_nwb_probes import _canonical
+    from wl_xsavefile.schema import core, ephys
+
+    dead = {"labels": dict.fromkeys(FEW, "dead")}
+    for segment in (ephys.SegmentConfig & key & {"insertion_number": 2}).keys():
+        for band in ("ap", "lf"):
+            ephys.choose_preprocessing(segment, band, dead)
+    # The other probe's LFP, in the second SpikeGLX file alone.
+    placed = (ephys.SegmentConfig * core.Segment.proj("start_s") & key & {"insertion_number": 1}).to_dicts()
+    ephys.choose_preprocessing(max(placed, key=lambda row: row["start_s"]), "lf", dead)
+    passed(daemon_module, prefix, key)
+    return _canonical(daemon_module, prefix, key, f"frozen-{case}", [], selection_extra={
+        "role": "canonical", "supersedes_activation_id": replaced["activation_id"]})
+
+
 def build_cases(daemon_module, prefix, tmp_path_factory, names, source_of) -> dict:
     """Each case in `names` (in `CASES`' order, with what it depends on),
     built: case -> (BuildResult, the activation it was built for).
@@ -390,6 +455,11 @@ def build_cases(daemon_module, prefix, tmp_path_factory, names, source_of) -> di
         elif kind == "xeyes":
             key, activation = xeyes_session(daemon_module, prefix, tmp_path_factory, f"frozen-{case}",
                                             spec["subject"], spec["session_id"], _day(spec["session_id"]))
+        elif kind == "signals":
+            key, activation = _signals(daemon_module, prefix, tmp_path_factory, case, spec)
+        elif kind == "signals-failed":
+            key = sessions[spec["of"]]
+            activation = _signals_failed(daemon_module, prefix, case, key, activations[spec["of"]])
         elif kind == "kiosk":
             first, second = spec["animals"]
             kiosk = kiosk_spec(first, second, spec["drinker"], datetime.date.fromisoformat(spec["first_day"]))

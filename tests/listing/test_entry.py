@@ -56,7 +56,27 @@ def test_a_run_lists_its_task_its_stop_its_segments_and_its_blocks():
     (segment,) = entry["segments"]
     assert segment["probes"] == [{"stream": "imec0", "serial": "19011110001", "part_number": "NP1000",
                                   "probe_type": "NP1000", "electrode_config_hash": "a" * 32, "n_electrodes": 3,
-                                  "electrodes": [0, 1, 2], "imro_table": f"(0,384)({'a' * 32})", "problem": ""}]
+                                  "electrodes": [0, 1, 2], "imro_table": f"(0,384)({'a' * 32})", "problem": "",
+                                  "lfp": "not_placed", "mua": "not_placed"}]
+
+
+def test_each_probe_says_whether_its_lfp_and_its_mua_are_made():
+    """By its segment and its serial; a word each, and never the reason."""
+    from wl_xsavefile.listing.entry import build_entry
+
+    def said(**changes):
+        census = [_probe("a", "a" * 32), {**_probe("a", "a" * 32, serial="19011110002"), "stream": "imec1"},
+                  _probe("b", "a" * 32), {**_probe("b", None, serial=None), "stream": "imec1"}]
+        entry = build_entry(_facts(
+            segments=[{"segment_id": name, "start_s": at, "end_s": at + 9} for name, at in (("a", 0.5), ("b", 10))],
+            census=census, censused=frozenset("ab"), **changes))
+        return [(probe["lfp"], probe["mua"]) for segment in entry["segments"] for probe in segment["probes"]]
+
+    signals = {("a", "19011110001"): {"lfp": "present", "mua": "failed"},
+               ("b", "19011110001"): {"lfp": "waiting", "mua": "stimulated"}}
+    assert said(signals=signals) == [("present", "failed"), ("not_placed",) * 2, ("waiting", "stimulated"), ("not_placed",) * 2]
+    # Freeing the session's scratch copy takes the signals along: nothing is waited for, and nothing is known.
+    assert said(signals={}, freed=True) == [(None, None)] * 4
 
 
 def test_a_recording_with_no_measured_run_is_listed_as_waiting():
@@ -141,7 +161,7 @@ def test_a_probe_the_census_could_not_name_is_listed_with_its_problem():
     assert entry["segments"][0]["probes"][1] == {
         "stream": "imec1", "serial": None, "part_number": None, "probe_type": None, "electrode_config_hash": None,
         "n_electrodes": None, "electrodes": None, "imro_table": None,
-        "problem": "the .meta names no serial (imDatPrb_sn)"}
+        "problem": "the .meta names no serial (imDatPrb_sn)", "lfp": "not_placed", "mua": "not_placed"}
     assert (entry["probes"], entry["flags"]) == (["19011110001"], [])
 
 

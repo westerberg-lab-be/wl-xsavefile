@@ -8,7 +8,8 @@ section 7).
 attribute that changes when a column is appended, so a group checksum
 breaks on exactly the accretion it must tolerate. **A ragged column is a
 pair**: `x` and `x_index` are recorded together, so a change cannot hide in
-the half left unnamed. Not hashed: `/specifications` (the schema the file
+the half left unnamed. **No numeric dataset is held whole**: it is hashed a
+block of rows at a time, which gives the digest of the whole. Not hashed: `/specifications` (the schema the file
 carries, not data) and `/file_create_date` (when it was written)."""
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 from sys import argv, executable
 from sys import path as search_path
@@ -27,9 +29,26 @@ import numpy as np
 _SKIPPED = ("/specifications", "/file_create_date")
 
 
-def _content_bytes(dataset: h5py.Dataset) -> bytes:
+#: How much of a numeric dataset is read at once. A probe's signal is gigabytes.
+BLOCK_BYTES = 16 * 1024 * 1024
+
+
+def _content(dataset: h5py.Dataset) -> Iterator[bytes]:
     """The decoded contents, as bytes that do not depend on HDF5's layout,
-    chunking or compression."""
+    chunking or compression, nor on where they are cut."""
+    if dataset.ndim and dataset.dtype.kind in "biufc":
+        # Whole chunks, or each would be decompressed once for every block it is in.
+        together = dataset.chunks[0] if dataset.chunks else 1
+        row_bytes = dataset.dtype.itemsize * int(np.prod(dataset.shape[1:], dtype=int))
+        rows = together * max(1, BLOCK_BYTES // max(1, together * row_bytes))
+        for start in range(0, len(dataset), rows):
+            yield np.ascontiguousarray(dataset[start:start + rows]).tobytes()
+    else:
+        yield _small_content(dataset)
+
+
+def _small_content(dataset: h5py.Dataset) -> bytes:
+    """`_content` of a text, a reference or a single value, read whole."""
     values = dataset[()]
     if dataset.dtype.kind == "O" and h5py.check_string_dtype(dataset.dtype) is None:
         # Object references: hash the paths they point at.
@@ -53,7 +72,9 @@ def dataset_checksums(path: Path, only: frozenset[str] | set[str] | None = None)
         for name in sorted(names):
             if name.startswith(_SKIPPED) or (only is not None and name not in only):
                 continue
-            dataset = handle[name]
+            dataset, digest = handle[name], hashlib.sha256()
+            for part in _content(dataset):
+                digest.update(part)
             if name.endswith("_index"):
                 paired = name[: -len("_index")]
             elif name + "_index" in present:
@@ -64,7 +85,7 @@ def dataset_checksums(path: Path, only: frozenset[str] | set[str] | None = None)
                 "dataset_path": name,
                 "dtype": str(dataset.dtype),
                 "shape": str(tuple(dataset.shape)),
-                "sha256": hashlib.sha256(_content_bytes(dataset)).hexdigest(),
+                "sha256": digest.hexdigest(),
                 "paired_with": paired if paired in present else "",
             })
     return rows

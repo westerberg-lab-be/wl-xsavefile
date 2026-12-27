@@ -504,12 +504,20 @@ learnings:
       through the header, by another reader; and tests run side
       by side, each worker with its own database, hiding that two of them met
       other files' rows on CI, so the suite runs once in one process before a
-      merge that adds database tests; and HDF5 killing the process on a full
+      merge that adds database tests; and a test's temporary folder lying
+      inside the checkout, so that a copy of the checkout into it copied
+      itself until the disk was full; and hdmf storing a column of whole
+      numbers as integers where the layout has floats; and
+      HDF5 killing the process on a full
       disk, so free space is checked first and the file is written in a
       process of its own (archive/room.py), while a test that replaces the
       library with a function that raises proves nothing about the library;
-      and a filter leaving rounding of a flat channel that differs between
-      processors, so a flat channel is set to 0 before any comparison.
+      and a file's list of gaps made from what was lost, which said nothing
+      of the values left out beside it, so make it from the values there;
+      a filter leaving rounding of a flat channel that differs between
+      processors, so a flat channel is set to 0 before any comparison;
+      and a signal planted larger than any disk taking 43 GB in the
+      library that plans its chunks, so plant a small full disk.
 
 tools:
   - name: kiosk-lane-whole-lines
@@ -1026,17 +1034,17 @@ publishes:
 
   - name: nwb-session
     kind: nwb
-    at: docs/fixtures/nwb/layout-7.json
+    at: docs/fixtures/nwb/layout-8.json
     stability: provisional
     what: >-
       One file per activation: the session's record (runs, blocks, trials,
       task events, conditions, controls, parameter changes, stimuli), its eye
       (gaze, pupils, every detector's saccades and their agreement, validity)
-      and its probes, on one clock, stamped with a layout number in
+      and its probes, with the LFP and MUA of each, on one clock, stamped with a layout number in
       /processing/wl_xsavefile/file_identity (layouts 1 to 3 have it under
       /processing/wl_xpreproc, which only this repository's frozen samples
-      and synthetic files carry). layout-7.json declares every object
-      layout 7 writes, with a meaning for each column; the parts it
+      and synthetic files carry). layout-8.json declares every object
+      layout 8 writes, with a meaning for each column; the parts it
       marks covered are what wl-xgameover's ask P1 reads. Layout 2 is layout 1
       with a group-cage kiosk animal's lab day: three columns of trials
       (trial_in_animal, identity_source, lab_day), rig_outcome's left and
@@ -1065,7 +1073,13 @@ publishes:
       time (trials' rig_rt_s) and the program that ran each run (runs'
       software), each only where wl-xcon's record says it, and two texts said
       right: which trials move a staircase (stepped), and what a condition's
-      wrong counts.
+      wrong counts. Layout 8 is layout 7 with each probe's LFP and MUA:
+      /processing/ecephys/LFP/<group> and MUA_<group>, int16 with a
+      conversion to volts and one timestamp per sample in session seconds; a
+      row for each of them, present or not and why, how it was filtered and
+      timed (neural_signals); where they have no samples
+      (neural_signal_gaps); and what each electrode's channel was found to be
+      (four columns of the electrodes).
       Files already published keep their layout. Units (Kilosort output) are
       still planned. Read it through nwb-reader, not by path.
 
@@ -1074,7 +1088,10 @@ publishes:
     at: wl_xsavefile/nwb/read.py
     stability: provisional
     what: >-
-      read_identity, read_session and read_series (with layout_of): an
+      read_identity, read_session, read_series and read_signal (with
+      layout_of), the last a stretch of one probe's LFP or MUA in microvolts,
+      read from the disk and no more than is asked for (SignalAbsent, with a
+      state and a reason, where there is none): an
       h5py-only reader that returns plain dataclasses and NumPy arrays and
       holds no file handle. It reads every layout this repository has ever
       written, each through its own frozen branch, and refuses a file that
@@ -1094,7 +1111,8 @@ publishes:
       wl-xeyes session, fine and coarse both calibrated; v4/: the same
       file as layout 4 writes it; v5/: a session that paid rewards and
       tokens; v6/: a session with two eye maps; v7/: wl-xcon's token
-      sample, grafted), each with expected.json, what the
+      sample, grafted; v8/: two probes' LFP and MUA, and the same session
+      after one probe's failed), each with expected.json, what the
       reader returned when it was frozen, and inputs.json, how it was built.
       wl-xgameover's ask P2. Versioned, and never edited once published.
 

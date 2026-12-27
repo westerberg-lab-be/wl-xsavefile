@@ -456,9 +456,11 @@ def test_a_file_waits_for_the_census_of_its_session(three_probes):
         assert readiness(activation).startswith("waiting on ProbeCensus")
     finally:
         ephys.ProbeCensus.populate(last)
-    # The census takes its probes' clocks with it, and the file waits for those too.
+    # The census takes its probes' clocks with it, and those the signals made by them, and the file waits for each.
     assert readiness(activation).startswith("waiting on ProbeClock")
     ephys.ProbeClock.populate(last)
+    assert readiness(activation).startswith("waiting on Signal")
+    ephys.Signal.populate(last)
     assert readiness(activation) is None
 
 

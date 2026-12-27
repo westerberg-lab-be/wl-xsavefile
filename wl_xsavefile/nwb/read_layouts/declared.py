@@ -129,6 +129,10 @@ def _series(path: str, group: h5py.Group, spec: dict, out: list[str]) -> None:
         out.append(f"{path}: matches none of its forms: " + "; ".join(missed))
         return
     data = group["data"]
+    # Without its times, or the factor that makes its numbers volts, or the site of each column, it cannot be read.
+    out += [f"{path}: it has no {name}" for name in ("timestamps", *spec.get("datasets", {})) if name not in group]
+    if "conversion" not in data.attrs:
+        out.append(f"{path}: its data has no conversion")
     if data.dtype.name != spec["dtype"]:
         out.append(f"{path}: data is {data.dtype.name}, declared {spec['dtype']}")
     shape = spec.get("shape")
