@@ -546,3 +546,13 @@ so said that a full disk was an OSError.
   write inside it (`tests/ephys/test_signal_file.py`).
 - `multiprocessing` with "spawn" runs the caller's own script again in the child where that has no `__main__` guard.
   `subprocess` with `-c` does not.
+
+## What a filter leaves of a flat channel is another number on each processor
+
+A high-pass takes a constant channel to about 1e-12 uV, not to 0. A rule that divides by the median of all channels then
+compares rounding with rounding, and a probe that recorded nothing had "dead" channels on two computers and some "noise"
+ones on GitHub's.
+
+- **Cost:** one three-hour run on GitHub, 2026-12-27. No probe with a live median was labelled wrongly.
+- **Rule:** set what counts as flat to exactly 0 before it is compared. Test it with planted rounding, one waveform in two
+  strengths: independent noise on each channel showed nothing.
