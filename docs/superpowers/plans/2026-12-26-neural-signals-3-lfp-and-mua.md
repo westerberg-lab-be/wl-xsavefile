@@ -124,6 +124,11 @@ names it.
 - [ ] Full suite once on the workstation; the reference-gated eye tests on the Mac; a fresh reviewer; merge by the standing
   approval.
 
+## State on 2026-12-27
+
+Tasks 1 to 4 are done; Task 5 is open. What was built, measured and decided is in
+[the handoff](../../handoffs/2026-12-26-lfp-and-mua.md). The notes below are from before Tasks 2 to 4.
+
 ## State on 2026-12-26, and what Task 1 found for the rest
 
 Task 1 is done (`10d8d820`; 629 passed on its covering files; its tests were written beside the code, and 25 mutations stand in
