@@ -198,9 +198,9 @@ def job(sessions):
 
 @pytest.mark.parametrize(("age", "reserved_s", "put_back"), [
     (None, 10, 1),          # no such process
-    (100, 90, 0),           # older than the reservation, so it is the one that made it
-    (100, 101, 0),          # as old as it, by what `ps` can say
-    (100, 200, 1),          # begun long after it: another, that was given the number
+    (10_000, 90, 0),        # older than the reservation, so it is the one that made it
+    (10_000, 10_100, 0),    # as old as it, within the margin
+    (10_000, 90_000, 1),    # begun long after it: another, that was given the number
     ("unknown", 10_000, 0)])
 def test_a_job_is_put_back_only_when_its_own_process_is_gone(sessions, job, monkeypatch, age, reserved_s, put_back):
     from wl_xsavefile import daemon
@@ -214,6 +214,9 @@ def test_a_job_is_put_back_only_when_its_own_process_is_gone(sessions, job, monk
         return age
 
     monkeypatch.setattr(daemon, "age_s", age_s)
+    # `ps` cuts to whole seconds. Here the margin is wide, so that a slow computer does not use it up.
+    assert daemon._AGE_MARGIN_S >= 2
+    monkeypatch.setattr(daemon, "_AGE_MARGIN_S", 3600)
     job(reserved_s, pid=4321)
     assert daemon.put_back_abandoned([ephys.Signal]) == put_back
     assert _status(ephys.Signal, sessions["first"]) == ["pending" if put_back else "reserved"]
@@ -240,8 +243,10 @@ def test_a_job_whose_connection_is_still_there_is_not_put_back(sessions, job, mo
     from wl_xsavefile.schema import ephys
 
     monkeypatch.setattr(daemon, "age_s", lambda _pid: None)
-    other = _own_connection()
+    other, connections = _own_connection(), daemon._connections
+    assert other.connection_id in connections()[0] and connections()[1] > 0
     try:
+        monkeypatch.setattr(daemon, "_connections", lambda: (connections()[0], 10_000))
         job(1, pid=4321, connection_id=other.connection_id)
         assert daemon.put_back_abandoned([ephys.Signal]) == 0
         job(10 ** 8, pid=4321, connection_id=other.connection_id)

@@ -4,6 +4,7 @@ and the MUA of every probe in every segment, as files beside the session's folde
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -646,12 +647,16 @@ def test_what_a_killed_process_left_goes_with_the_next_signal(one, prefix):
         spool = left.with_name(f".{left.name}.spool")
         spool.write_bytes(b"0")
         other.kill()
+    # And what this process made before, and was refused.
+    refused = left.with_name(f"{left.name.rsplit('.', 2)[0]}.{os.getpid()}-00000000.h5")
+    refused.write_bytes(b"0")
     kept = left.with_name("a-persons-own.h5")
     kept.write_bytes(b"0")
     try:
         (ephys.Signal.jobs & _where(row)).delete_quick()
         ephys.Signal.populate(_where(row))
         assert _files(one) == sorted([kept, *map(_path, _rows(one))]) and not spool.exists() and not left.exists()
+        assert not refused.exists()
     finally:
         kept.unlink()
 
