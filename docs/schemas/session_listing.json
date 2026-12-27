@@ -497,7 +497,7 @@
     },
     "ListedProbe": {
       "additionalProperties": false,
-      "description": "One probe in one SpikeGLX segment, from `ephys.ProbeCensus`. Two\nsegments with the same `electrode_config_hash` for a serial share a bank\nsetting. `electrodes` are SpikeGLX electrode numbers (bank x 384 +\nchannel for the NP1.0 family), the saved channels only; `imro_table` is\nthe segment's `~imroTbl`, verbatim.",
+      "description": "One probe in one SpikeGLX segment, from `ephys.ProbeCensus`. Two\nsegments with the same `electrode_config_hash` for a serial share a bank\nsetting. `electrodes` are SpikeGLX electrode numbers (bank x 384 +\nchannel for the NP1.0 family), the saved channels only; `imro_table` is\nthe segment's `~imroTbl`, verbatim.\n\n`lfp` and `mua` say how that signal of this recording stands, in the\nwords of a data file's `neural_signals`, and never why: `present`, it is\nmade; `failed`, it could not be; `not_placed`, no insertion of the probe\nis known here, so its channels were not looked at; `stimulated`, the\nartifacts are not removed yet; and `waiting`, not made yet. Null once the\nsession's scratch copy is freed: the signals went with it, and a data\nfile built before says itself what it has.",
       "properties": {
         "electrode_config_hash": {
           "anyOf": [
@@ -534,6 +534,44 @@
             }
           ],
           "title": "Imro Table"
+        },
+        "lfp": {
+          "anyOf": [
+            {
+              "enum": [
+                "present",
+                "failed",
+                "not_placed",
+                "stimulated",
+                "waiting"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lfp"
+        },
+        "mua": {
+          "anyOf": [
+            {
+              "enum": [
+                "present",
+                "failed",
+                "not_placed",
+                "stimulated",
+                "waiting"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mua"
         },
         "n_electrodes": {
           "anyOf": [

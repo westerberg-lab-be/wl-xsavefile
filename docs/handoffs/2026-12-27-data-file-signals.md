@@ -1,12 +1,13 @@
 # LFP and MUA in the data file: NWB layout 8
 
 Branch `feat/nwb-signals`. Design: `docs/superpowers/specs/2026-12-25-neural-signals-design.md`, sections 5 and 9; plan:
-`docs/superpowers/plans/2026-12-27-neural-signals-4-data-file.md`, Tasks 1 to 4. It builds on
-[LFP and MUA of every probe](2026-12-26-lfp-and-mua.md). Tasks 5 to 7 (the listing, the long work in a process of its own, and
-the whole branch) are not in it.
+`docs/superpowers/plans/2026-12-27-neural-signals-4-data-file.md`, Tasks 1 to 5. It builds on
+[LFP and MUA of every probe](2026-12-26-lfp-and-mua.md). Tasks 6 and 7 (the long work in a process of its own, and the whole
+branch) are not in it.
 
 | Where | What |
 |---|---|
+| `listing/entry.py`, `schema/ephys.py::signal_states` | Each listed probe's `lfp` and `mua` |
 | `nwb/checksums.py` | A dataset is read a stretch at a time, whatever its size |
 | `nwb/signals.py` | `cut` and `join`: which samples a file gets, or why none. `add_signals`: the series and the two tables |
 | `nwb/assemble.py` | The file put together, and written in a process of its own |
@@ -122,6 +123,35 @@ signal is its neighbours').
   `ReadRefused`, since nothing is wrong with the file.
 - The frozen files are `docs/fixtures/nwb/v8/signals` and `signals-failed`. `expected.json` has a digest of every signal's samples.
 
+## The listing, for wl.works
+
+`GET /sessions`: in `sessions[].segments[].probes[]`, each probe of a segment gains `lfp` and `mua`. No other key changes, and
+none goes. Each is one of these words, or null:
+
+| Value | |
+|---|---|
+| `"present"` | The signal of this recording is made |
+| `"failed"` | It could not be made. The reason is in the data file, not here |
+| `"not_placed"` | No insertion of this probe is known here, so its channels were never looked at |
+| `"stimulated"` | The probe stimulated, and the artifacts are not removed yet. Only an Intan stimulates today, and the listing has none |
+| `"waiting"` | Not made yet: it is under way, its probe's clock or its filters come first, or a job is to be tried again. Also after a person chose other filters, until the new signal is made |
+| `null` | The session's scratch copy was freed, and the signals with it. What a data file has, it says itself |
+
+An example of each, with the probe's other keys left out:
+
+    "segments": [
+      {"segment_id": "2027-04-12_01_g0_t0.nidq.bin", "start_s": 0.4, "end_s": 3601.2, "probes": [
+        {"stream": "imec0", "serial": "18408400011", "problem": "", "lfp": "present", "mua": "failed"},
+        {"stream": "imec1", "serial": "18408400022", "problem": "", "lfp": "waiting", "mua": "waiting"},
+        {"stream": "imec2", "serial": "18408400033", "problem": "", "lfp": "not_placed", "mua": "not_placed"},
+        {"stream": "imec3", "serial": "18408400044", "problem": "", "lfp": "stimulated", "mua": "stimulated"}]}]
+
+and of a session that was freed: `"lfp": null, "mua": null` for every probe.
+
+- They are of **one recording**, a probe in one SpikeGLX file. The words that belong to a whole data file, `partial`,
+  `no_samples` and `sites_differ`, never come here.
+- A word that changes changes the session's entry, so it is listed again.
+
 ## How it behaves
 
 - **A file waits for its signals**, and for the filters before them, as for the probes' clocks. One that the recording cannot
@@ -182,6 +212,11 @@ One hour of one probe's MUA, 384 channels of noise: 2.8 GB of numbers, 1.6 GB as
   layout needs a decision** on where old sets are kept.
 - `PUPIL_SERIES` is left as it was: its text already differs by tracker.
 
+- **A freed session's `lfp` and `mua` are null**, not `waiting`: freeing takes the signals' rows along, and nobody waits for
+  them. If wrong: a page shows nothing where it could say `present`.
+- **A probe in one recording under two insertions has the worse word**: `waiting`, `failed`, `stimulated`, `present`. If wrong:
+  such a recording is called worse than one of its two signals is.
+
 ## Limits
 
 - **Freeing scratch does not ask whether a file has copied its signals.** It waits for the signals to be made, and for the
@@ -192,4 +227,3 @@ One hour of one probe's MUA, 384 channels of noise: 2.8 GB of numbers, 1.6 GB as
   process: with hours of eye samples, that is the larger part.
 - **No real recording has been through it.** Times and memory are of made noise, for one probe, and no file of 8 hours and 4
   probes was written whole.
-- The daily listing says nothing of the signals yet (plan Task 5).

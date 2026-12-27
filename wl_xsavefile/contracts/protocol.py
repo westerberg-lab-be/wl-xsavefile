@@ -794,12 +794,24 @@ def _in_order(item: str, start_s: float, end_s: float) -> None:
             {"item": item, "start_s": start_s, "end_s": end_s})
 
 
+#: How a probe's LFP or MUA of one segment stands (`schema/ephys.py::signal_states`).
+ListedSignal = Literal["present", "failed", "not_placed", "stimulated", "waiting"]
+
+
 class ListedProbe(BaseModel):
     """One probe in one SpikeGLX segment, from `ephys.ProbeCensus`. Two
     segments with the same `electrode_config_hash` for a serial share a bank
     setting. `electrodes` are SpikeGLX electrode numbers (bank x 384 +
     channel for the NP1.0 family), the saved channels only; `imro_table` is
-    the segment's `~imroTbl`, verbatim."""
+    the segment's `~imroTbl`, verbatim.
+
+    `lfp` and `mua` say how that signal of this recording stands, in the
+    words of a data file's `neural_signals`, and never why: `present`, it is
+    made; `failed`, it could not be; `not_placed`, no insertion of the probe
+    is known here, so its channels were not looked at; `stimulated`, the
+    artifacts are not removed yet; and `waiting`, not made yet. Null once the
+    session's scratch copy is freed: the signals went with it, and a data
+    file built before says itself what it has."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -812,6 +824,8 @@ class ListedProbe(BaseModel):
     electrodes: list[int] | None
     imro_table: str | None
     problem: str
+    lfp: ListedSignal | None = None
+    mua: ListedSignal | None = None
 
 
 class ListedSegment(BaseModel):

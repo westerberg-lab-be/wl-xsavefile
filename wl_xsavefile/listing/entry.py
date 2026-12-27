@@ -129,6 +129,10 @@ class SessionFacts:
     probe_clocks: list[dict] = ()
     # Its `ephys.ProbeCensus.Unmatched` paths, each once: probe files no probe was read from.
     unmatched_probe_files: list[str] = ()
+    # How each placed probe's LFP and MUA stand, by segment and serial (`ephys.signal_states`); and whether the
+    # session's scratch copy is freed, which takes the signals' rows along.
+    signals: dict[tuple[str, str], dict[str, str]] = dataclasses.field(default_factory=dict)
+    freed: bool = False
 
 
 _PIECE_ID = re.compile(r"\d+/\d+")
@@ -201,6 +205,8 @@ def build_entry(facts: SessionFacts) -> dict:
             "probe_type": part["probe_type"], "electrode_config_hash": part["electrode_config_hash"],
             "n_electrodes": None if electrodes is None else len(electrodes), "electrodes": electrodes,
             "imro_table": part["imro_table"], "problem": part["problem"],
+            **(dict.fromkeys(("lfp", "mua")) if facts.freed else facts.signals.get(
+                (part["segment_id"], part["probe_serial"]), dict.fromkeys(("lfp", "mua"), "not_placed"))),
         })
     segments = [
         {"segment_id": segment["segment_id"], "start_s": segment["start_s"], "end_s": segment["end_s"],
@@ -445,6 +451,7 @@ def gather_all(keys: list[dict]) -> dict[tuple[str, datetime.datetime], SessionF
     M9)."""
     import datajoint as dj
 
+    from wl_xsavefile.archive.scratch import freed_sessions
     from wl_xsavefile.schema import core, ephys, ingest, pipeline, request, timebase
 
     keys = [{name: key[name] for name in ("subject", "session_datetime")} for key in keys]
@@ -517,6 +524,10 @@ def gather_all(keys: list[dict]) -> dict[tuple[str, datetime.datetime], SessionF
         "reference_time", "reference_source").to_dicts()}
     ni_facts = gather_ni(keys)
     unmatched = _by_session((ephys.ProbeCensus.Unmatched & keys).to_dicts())
+    signals = collections.defaultdict(dict)
+    for (subject, moment, segment_id, serial), states in ephys.signal_states(keys).items():
+        signals[(subject, moment)][(segment_id, serial)] = states
+    freed = {_session(row) for row in freed_sessions()}
     stored_eyes = collections.defaultdict(set)
     for table in (core.Segment, core.RejectedSegment):
         for row in (table & keys & [{"system": system} for system in EYE_SYSTEMS]).proj().to_dicts():
@@ -551,6 +562,8 @@ def gather_all(keys: list[dict]) -> dict[tuple[str, datetime.datetime], SessionF
             nidq_missing=ni_facts[session].missing,
             probe_clocks=ni_facts[session].probe_clocks,
             unmatched_probe_files=sorted({row["file_path"] for row in unmatched.get(session, [])}),
+            signals=signals.get(session, {}),
+            freed=session in freed,
             blocks=blocks.get(session, []),
             block_attributes=dict(attributes.get(session, {})),
             trial_counts=trials.get(session, {}),

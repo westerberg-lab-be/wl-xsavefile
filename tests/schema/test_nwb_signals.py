@@ -114,7 +114,9 @@ def test_what_one_probe_missed_is_a_gap_of_both_its_signals_and_not_of_the_other
         if serial == serials[0]:
             assert part.gaps == ()
         else:
-            ((start_s, stop_s, why),) = part.gaps
+            (start_s, stop_s, why), *end = part.gaps
+            # Its clock is slower than the NI card's, so its file ends some milliseconds before the last run does.
+            assert all(0 < b - a < 0.006 and 14.9 < a and said == "not_recorded" for a, b, said in end) and len(end) < 2
             # And up to `edge_ms`, and one value's distance, on either side.
             before, after = SECOND.gap[0] - start_s, stop_s - SECOND.gap[1]
             assert 0 < before < 0.0065 and 0.003 < after < 0.0085 and why == "not_recorded"

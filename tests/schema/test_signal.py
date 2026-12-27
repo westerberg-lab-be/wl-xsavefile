@@ -346,6 +346,56 @@ def test_a_persons_choice_makes_a_second_signal_that_holds_and_keeps_the_first(o
     assert not ephys.Signal().key_source & one
 
 
+def test_the_states_are_those_of_the_signals_that_hold(sessions):
+    """The listing asks for all of them at once, and `held_signal` for one probe: they must not differ."""
+    from wl_xsavefile.schema import ephys
+
+    keys = [key for key, _serials in sessions.values()]
+    states = ephys.signal_states(keys)
+    placed = (ephys.SegmentConfig * ephys.ProbeInsertion.proj("probe_serial") & keys).to_dicts()
+    assert set(states) == {tuple(row[name] for name in ephys.STATE_KEY) for row in placed} and len(placed) == 6
+    for row in placed:
+        said = states[tuple(row[name] for name in ephys.STATE_KEY)]
+        for kind in ("lfp", "mua"):
+            held = ephys.Signal & ephys.held_signal(row, kind)
+            assert said[kind] == ("failed" if held.fetch1("problem") else "present")
+    key, (serial,) = sessions["no_lf"]
+    assert [said for where, said in states.items() if where[-1] == serial] == [{"lfp": "failed", "mua": "present"}]
+
+
+def test_a_signal_that_is_to_be_made_again_is_waited_for(one, prefix):
+    from wl_xsavefile.schema import ephys
+
+    def said():
+        (states,) = ephys.signal_states([one]).values()
+        return states["lfp"], states["mua"]
+
+    assert said() == ("present", "present")
+    ephys.choose_preprocessing(_segment(one), "ap", {"labels": {7: "dead"}, "reference_mode": "none"})
+    assert said() == ("present", "waiting")  # the older one is there, and no longer the one to use
+    ephys.Preprocessing.populate(one)
+    assert said() == ("present", "waiting")
+    ephys.Signal.populate(one)
+    assert said() == ("present", "present")
+
+
+def test_a_probe_that_stimulated_says_so_and_two_insertions_have_the_worse(one, monkeypatch):
+    """By words, since no stage can place an Intan's probe, or a probe that was moved while it recorded."""
+    from wl_xsavefile.ephys.preprocessing import STIMULATED
+    from wl_xsavefile.schema import ephys
+
+    row = _where(_rows(one, kind="mua")[0])
+    ephys.Signal.update1({**row, "problem": f"{STIMULATED}: x"})
+    try:
+        (states,) = ephys.signal_states([one]).values()
+        assert states == {"lfp": "present", "mua": "stimulated"}
+    finally:
+        ephys.Signal.update1({**row, "problem": ""})
+    assert [ephys.worst_state(states) for states in (
+        ["present"], ["present", "stimulated"], ["stimulated", "failed"], ["failed", "waiting", "present"])] == [
+        "present", "stimulated", "failed", "waiting"]
+
+
 def test_of_two_rows_by_default_sets_the_first_holds_and_gets_the_signal(one, prefix, monkeypatch):
     """A person asked for a later version's defaults, and took that back."""
     from wl_xsavefile.schema import ephys
