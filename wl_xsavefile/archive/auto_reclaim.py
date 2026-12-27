@@ -173,7 +173,7 @@ def auto_reclaim(nas_root: Path, *, prefix: str = DEFAULT_PREFIX, now: datetime.
     `nas_root` is the share root a person gives `wlxsf reclaim`: the artifact's
     recorded path already starts with its subject (the final review's C1)."""
     from wl_xsavefile.archive import stage
-    from wl_xsavefile.archive.scratch import Refused, free_session, recorded_session_dir
+    from wl_xsavefile.archive.scratch import Refused, StillRead, free_session, recorded_session_dir
 
     unreachable = stage.share_unreachable(nas_root)
     if unreachable is not None:
@@ -187,6 +187,9 @@ def auto_reclaim(nas_root: Path, *, prefix: str = DEFAULT_PREFIX, now: datetime.
         try:
             session_dir = Path(recorded_session_dir(key, prefix=prefix))
             bytes_freed = free_session(session_dir, key, nas_root, prefix=prefix, freed_by="daemon")
+        except StillRead as error:
+            # No refusal of the session's, so the next pass asks again rather than after a grace.
+            errors.append(f"{where}: {error}")
         except Refused as error:
             errors.append(f"{where}: refused: {error}")
             try:

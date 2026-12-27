@@ -290,18 +290,78 @@ def test_signals_that_could_not_be_removed_are_named(landed, prefix, capsys):
 
     session_dir, key, nas_root = _ready(landed, "rhsig4", prefix)
     folder = _with_a_signal(session_dir, key, prefix)
-    remove = shutil.rmtree
+    rename = os.rename
 
-    def refused(path, *args, **said):
-        if Path(path) == folder:
-            raise PermissionError(13, "Permission denied", str(path))
-        remove(path, *args, **said)
+    def refused(source, target):
+        if Path(source) == folder:
+            raise PermissionError(13, "Permission denied", str(source))
+        rename(source, target)
 
     capsys.readouterr()
-    with patch.object(scratch.shutil, "rmtree", refused):
+    with patch.object(scratch.os, "rename", refused):
         assert _reclaim(session_dir, nas_root, prefix) == 1
     said = capsys.readouterr().out
     assert f"{session_dir} is not present" in said and f"{folder} is left over" in said
+    assert not _staging(session_dir, ".reclaiming").exists()
+
+
+def test_a_session_is_not_back_before_the_signals_of_the_old_copy_are_gone(landed, prefix):
+    """Made again meanwhile, by another process, the new ones would be deleted with them."""
+    from wl_xsavefile.archive import scratch
+
+    session_dir, key, nas_root = _ready(landed, "rhsig6", prefix)
+    folder = _with_a_signal(session_dir, key, prefix)
+    remove, seen = shutil.rmtree, []
+
+    def removed(path, *args, **said):
+        if Path(path) == _staging(session_dir, ".reclaiming"):
+            seen.append((folder.exists(), (Path(path) / folder.name).is_dir(), _rehydrate(session_dir, nas_root, prefix)))
+        remove(path, *args, **said)
+
+    with patch.object(scratch.shutil, "rmtree", removed):
+        assert _reclaim(session_dir, nas_root, prefix) == 0
+    assert seen == [(False, True, 1)] and not session_dir.exists()
+
+
+@pytest.mark.parametrize("ended", ["done", "killed"])
+def test_a_session_is_not_freed_while_another_process_reads_it(landed, prefix, capsys, ended):
+    """Forced, as here, it may be freed before its signals are made. What reads it may take hours."""
+    from tests.archive.test_in_use import reader
+    from wl_xsavefile.schema import archive
+
+    session_dir, key, nas_root = _ready(landed, f"rhuse{ended[0]}", prefix)
+    before = _files(session_dir)
+    capsys.readouterr()
+    with reader(session_dir) as other:
+        assert _reclaim(session_dir, nas_root, prefix) == 1
+        said = _refusal(capsys.readouterr().out)
+        assert "a computation is reading its files" in said and "--only signals" in said
+        assert _files(session_dir) == before and not archive.ScratchReclamation & key
+        if ended == "killed":
+            other.kill()
+            other.wait()
+            assert _reclaim(session_dir, nas_root, prefix) == 0
+    if ended == "done":
+        assert _reclaim(session_dir, nas_root, prefix) == 0
+    assert not session_dir.exists()
+
+
+def test_nothing_begins_to_read_a_session_that_is_being_freed(landed, prefix):
+    from wl_xsavefile.archive import proof
+    from wl_xsavefile.archive.in_use import InUse, reading
+
+    session_dir, _key, nas_root = _ready(landed, "rhuse2", prefix)
+    prove, seen = proof.prove_artifact, []
+
+    def proving(*args):
+        with pytest.raises(InUse) as raised, reading(session_dir):
+            pass
+        seen.append(raised.value)
+        return prove(*args)
+
+    with patch.object(proof, "prove_artifact", proving):
+        assert _reclaim(session_dir, nas_root, prefix) == 0
+    assert len(seen) == 1 and "freed" in str(seen[0])
 
 
 def test_a_folder_of_signals_is_no_session_to_the_watcher(landed, prefix):

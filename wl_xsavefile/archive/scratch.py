@@ -36,6 +36,11 @@ class Refused(Exception):
     "refusing: " and exits 1."""
 
 
+class StillRead(Refused):
+    """A computation in another process is reading the session's files (`archive/in_use.py`). Nothing is wrong with the
+    session, so nobody has to look at it: it may be freed when that is done."""
+
+
 def staging_dir(session_dir: Path, suffix: str) -> Path:
     """`root/.<name><suffix>` -- see the module docstring."""
     return session_dir.parent / f".{session_dir.name}{suffix}"
@@ -177,7 +182,30 @@ def free_session(
     fails. Self-contained on purpose: the predicate is re-evaluated here
     rather than trusted from a caller, so no caller can free a session the
     predicate blocks.
+
+    The folder is held all the while (`archive/in_use.py::moving`), so no
+    computation of another process begins on it, and `StillRead` is raised
+    where one is at it.
     """
+    from wl_xsavefile.archive.in_use import InUse, moving
+
+    try:
+        with moving(Path(session_dir)):
+            return _free_held(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
+    except InUse as exc:
+        raise StillRead(
+            f"{session_dir}: a computation is reading its files, or it is being freed already; try again when "
+            "that is done, or stop `wlxsf daemon --only signals` first"
+        ) from exc
+    except (FileNotFoundError, NotADirectoryError):
+        if Path(session_dir).is_dir():
+            raise
+    # Not there, so there is nothing to hold: the checks say what is wrong.
+    return _free_held(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
+
+
+def _free_held(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, freed_by: str) -> int:
+    """`free_session`, its folder held."""
     from wl_xsavefile.archive import reclaim
     from wl_xsavefile.archive.proof import prove_artifact
     from wl_xsavefile.archive.verify import _expected_digests, hash_reconstruction, stored_sizes
@@ -284,10 +312,7 @@ def free_session(
         )
 
     ephys.activate(prefix=prefix)
-    remove_through_staging(session_dir, record)
-    signals = ephys.signals_dir(session_dir)
-    if signals.is_dir():
-        shutil.rmtree(signals)
+    remove_through_staging(session_dir, record, beside=ephys.signals_dir(session_dir))
     return bytes_freed
 
 
@@ -299,7 +324,7 @@ def scratch_bytes(session_dir: Path) -> int:
                if p.is_file())
 
 
-def remove_through_staging(target: Path, record: Callable[[], None]) -> None:
+def remove_through_staging(target: Path, record: Callable[[], None], beside: Path | None = None) -> None:
     """Take `target` off its path and delete it, `record` writing the row
     that says so: the deletion `free_session` makes, and `archive/kiosk.py::
     free_kiosk` makes of a kiosk folder (design spec
@@ -310,7 +335,12 @@ def remove_through_staging(target: Path, record: Callable[[], None]) -> None:
     transaction with `record`, then that directory is deleted. A failure
     before the commit leaves `target` where it was and no row; a removal
     that fails after it leaves the staging directory for a person, which
-    `refuse_leftovers` and `scratch_state` then name."""
+    `refuse_leftovers` and `scratch_state` then name.
+
+    `beside`, a folder that serves nothing without `target`, goes with it if
+    it is there: moved into the staging directory too, once the row is in, so
+    that `target` cannot be restored while what was made of the old one is
+    still being deleted (`refuse_leftovers`)."""
     import datajoint as dj
 
     staging = staging_dir(target, RECLAIMING)
@@ -346,4 +376,8 @@ def remove_through_staging(target: Path, record: Callable[[], None]) -> None:
         except OSError:
             pass
         raise
-    shutil.rmtree(staging)
+    try:
+        if beside is not None and beside.is_dir():
+            os.rename(beside, staging / beside.name)
+    finally:
+        shutil.rmtree(staging)
