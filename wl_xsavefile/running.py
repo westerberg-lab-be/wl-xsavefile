@@ -30,8 +30,8 @@ _BEGIN_WAIT_S = 300
 
 #: A part that shows no sign for so long has stopped, or its timer has. The timers start one every quarter of an hour.
 QUIET = datetime.timedelta(hours=2)
-#: A pass that is at one step for so long is stuck. The longest known one is the MUA of a probe, about a sixth of the
-#: recording's length: two hours for twelve.
+#: A pass that is at one step for so long is stuck. The longest known one is the MUA of a probe, a third of the
+#: recording's length: four hours for twelve.
 STEP = datetime.timedelta(hours=12)
 #: No pass came to its end for so long: it is killed each time, or it has too much to do. A day of recordings with four
 #: probes takes `signals` about half a day, so three such days may lie ready.
@@ -77,7 +77,8 @@ class Sign:
 
     def _write(self, assignments: str, *values) -> None:
         marks = ", ".join(["%s"] * len(self._parts))
-        self._connection.query(f"UPDATE {_table()} SET {assignments} WHERE part IN ({marks}) AND host = %s AND pid = %s",
+        self._connection.query(f"UPDATE {_table()} SET {assignments}"
+                               f" WHERE part IN ({marks}) AND host = %s AND pid = %s",
                                args=(*values, *self._parts, platform.node(), os.getpid()))
 
     def _begin(self) -> None:
@@ -85,8 +86,8 @@ class Sign:
         for part in self._parts:
             self._connection.query(
                 f"INSERT INTO {_table()} (part, host, pid, started_at, alive_at, doing, doing_since, unfinished_since)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) AS new ON DUPLICATE KEY UPDATE host = new.host, pid = new.pid,"
-                " started_at = new.started_at, alive_at = new.alive_at, doing = new.doing, about = '',"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) AS new"
+                " ON DUPLICATE KEY UPDATE host = new.host, pid = new.pid, started_at = new.started_at, alive_at = new.alive_at, doing = new.doing, about = '',"
                 " doing_since = new.doing_since,"
                 f" unfinished_since = COALESCE({_table()}.unfinished_since, new.unfinished_since)",
                 args=(part, platform.node(), os.getpid(), now, now, self._doing[0], now, now))
@@ -131,6 +132,18 @@ def running(parts: Sequence[str], prefix: str, prepare) -> Iterator[Sign]:
                 sign._end(whole)
             except Exception as error:  # noqa: BLE001 -- nor does it fail for that once its work is done
                 _log.warning("the daemon's last sign could not be written: %s", error)
+    finally:
+        connection.close()
+
+
+@contextlib.contextmanager
+def without(part: str, prefix: str) -> Iterator[None]:
+    """Keep `part` from running for the block, or raise `AlreadyRunning` at once where it does."""
+    connection = _own_connection()
+    try:
+        if not _take(connection, lock_name(prefix, part), 0):
+            raise AlreadyRunning(f"wlxsf daemon is at the {part} now")
+        yield
     finally:
         connection.close()
 

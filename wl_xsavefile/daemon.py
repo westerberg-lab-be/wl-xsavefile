@@ -22,6 +22,7 @@ transaction; see section 10's hazard table.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import logging
 import platform
 from pathlib import Path
@@ -976,6 +977,13 @@ def _event_stage_keys() -> list[dict]:
 _SESSION_KEY = frozenset({"subject", "session_datetime"})
 
 
+def _currently_freed(prefix: str) -> list[dict]:
+    """`archive/scratch.py::currently_freed`, the one thing of that module the daemon uses: it frees nothing itself."""
+    from wl_xsavefile.archive.scratch import currently_freed
+
+    return currently_freed(prefix=prefix)
+
+
 def _not_freed(table, freed: list[dict]) -> tuple:
     """The restriction that leaves out every session in `freed`, as a tuple
     to splat into `table.populate(*...)`.
@@ -1369,13 +1377,11 @@ def _signals_pass(sign: Sign, prefix: str) -> dict:
     """The tables of `_SIGNALS` alone, one session after the other, the one that landed first first. What a session
     needs of the other part, its segments and its probes' places, is there or is waited for by the tables themselves
     (`key_source`), so a session that is not ready yet is left to a later pass."""
-    from wl_xsavefile.archive.scratch import currently_freed
-
     made = _Made(prefix, sign, "signals")
-    freed_skipped = len(currently_freed(prefix=prefix))
-    landed = _landed()
+    freed_skipped = len(_currently_freed(prefix=prefix))
+    order = _by_landing()
     sessions = {_session_of(key) for table in _SIGNALS for key in made.owed(table)}
-    for session in sorted(sessions, key=lambda one: (landed[one], one)):
+    for session in sorted(sessions, key=order):
         for table in _SIGNALS:
             made.one_by_one(table, dict(zip(pipeline.Session.primary_key, session, strict=True)))
     return {**dict.fromkeys(("archived", "nwb", "nwb_published", "nwb_moved", "nwb_corrected", "auto_reclaimed",
@@ -1384,10 +1390,11 @@ def _signals_pass(sign: Sign, prefix: str) -> dict:
             "jobs_put_back": made.put_back, "freed_skipped": freed_skipped}
 
 
-def _landed() -> dict[tuple, object]:
-    """When each session landed."""
-    rows = ingest.Ingestion.proj("ingested_at").to_dicts()
-    return {_session_of(row): row["ingested_at"] for row in rows}
+def _by_landing():
+    """The order of sessions, as a key to sort by: the one that landed first first. One that never landed has no files,
+    and is last."""
+    landed = {_session_of(row): row["ingested_at"] for row in ingest.Ingestion.proj("ingested_at").to_dicts()}
+    return lambda session: (landed.get(session, datetime.datetime.max), session)
 
 
 def _session_of(key: dict) -> tuple:
@@ -1431,9 +1438,7 @@ class _Made:
 
     def _open(self, table) -> tuple:
         """The restrictions to the sessions that `table` may read now."""
-        from wl_xsavefile.archive.scratch import currently_freed
-
-        return (*_not_freed(table, currently_freed(prefix=self._prefix)), *_clocked(table))
+        return (*_not_freed(table, _currently_freed(prefix=self._prefix)), *_clocked(table))
 
     def owed(self, table, *where) -> list[dict]:
         """The keys of `table` under `where` that a job waits for, in the order they are to be made: the session that
@@ -1446,15 +1451,14 @@ class _Made:
                 wanted = wanted & restriction
             # The job table's key has another lineage than the table's, as in DataJoint's own `populate`.
             keys = table.jobs.pending.restrict(wanted.proj(), semantic_check=False).keys()
-            landed = _landed()
+            by_landing = _by_landing()
         except Exception as exc:  # a failing stage must not stop the others
             self.errors.append(f"{table.__name__}: {exc}")
             return []
 
         def order(key: dict) -> tuple:
             kind = key.get("signal_type") or key.get("paramset_type")
-            session = _session_of(key)
-            return (landed[session], session, _KINDS.index(kind) if kind else 0, *map(str, _job_key(key)))
+            return (by_landing(_session_of(key)), _KINDS.index(kind) if kind else 0, *map(str, _job_key(key)))
 
         return sorted(keys, key=order)
 
@@ -1480,9 +1484,7 @@ def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, shar
     # an absence-tolerant stage could record a device that recorded as having
     # recorded nothing, and a new session landing at the same path would be
     # read in its place. See `archive/scratch.py::currently_freed`.
-    from wl_xsavefile.archive.scratch import currently_freed
-
-    freed = currently_freed(prefix=prefix)
+    freed = _currently_freed(prefix=prefix)
     freed_skipped = len(freed)
 
     for table in _first_tables():
@@ -1575,7 +1577,7 @@ def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, shar
             else:
                 from wl_xsavefile.nwb.build import run_stage
 
-                nwb_built, nwb_errors = run_stage(nwb_root, freed=currently_freed(prefix=prefix))
+                nwb_built, nwb_errors = run_stage(nwb_root, freed=_currently_freed(prefix=prefix))
                 errors.extend(nwb_errors)
 
             # Subject corrections (design spec
@@ -1592,7 +1594,7 @@ def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, shar
 
                 try:
                     nwb_corrected, correction_errors = run_corrections(
-                        nwb_slow, nwb_fast, freed=currently_freed(prefix=prefix))
+                        nwb_slow, nwb_fast, freed=_currently_freed(prefix=prefix))
                     errors.extend(correction_errors)
                 except Exception as exc:  # a failing stage must not stop the others
                     nwb_corrected = 0
@@ -1607,7 +1609,7 @@ def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, shar
 
                 try:
                     nwb_published, publish_errors = publish.run_publish(
-                        nwb_slow, nwb_fast, freed=currently_freed(prefix=prefix))
+                        nwb_slow, nwb_fast, freed=_currently_freed(prefix=prefix))
                     errors.extend(publish_errors)
                 except Exception as exc:  # a failing stage must not stop the others
                     nwb_published = 0
@@ -1642,7 +1644,7 @@ def _pass(sign: Sign, prefix: str, nas_root: Path | None, host: str | None, shar
         archived = None
     else:
         archived, archive_errors = _archive_stage(
-            nas_root, host, share, prefix=prefix, freed=currently_freed(prefix=prefix)
+            nas_root, host, share, prefix=prefix, freed=_currently_freed(prefix=prefix)
         )
         errors.extend(archive_errors)
         _leftovers_made, leftovers_errors = _kiosk_leftovers_stage(nas_root, host, share, prefix=prefix)

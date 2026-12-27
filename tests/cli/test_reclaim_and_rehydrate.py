@@ -315,12 +315,13 @@ def test_a_session_is_not_back_before_the_signals_of_the_old_copy_are_gone(lande
 
     def removed(path, *args, **said):
         if Path(path) == _staging(session_dir, ".reclaiming"):
-            seen.append((folder.exists(), (Path(path) / folder.name).is_dir(), _rehydrate(session_dir, nas_root, prefix)))
+            restored = _rehydrate(session_dir, nas_root, prefix) == 0
+            seen.append((folder.exists(), (Path(path) / folder.name).is_dir(), restored))
         remove(path, *args, **said)
 
     with patch.object(scratch.shutil, "rmtree", removed):
         assert _reclaim(session_dir, nas_root, prefix) == 0
-    assert seen == [(False, True, 1)] and not session_dir.exists()
+    assert seen == [(False, True, False)] and not session_dir.exists()
 
 
 @pytest.mark.parametrize("ended", ["done", "killed"])
@@ -344,6 +345,44 @@ def test_a_session_is_not_freed_while_another_process_reads_it(landed, prefix, c
     if ended == "done":
         assert _reclaim(session_dir, nas_root, prefix) == 0
     assert not session_dir.exists()
+
+
+def test_a_person_frees_nothing_while_the_daemon_is_at_the_rest(landed, prefix, capsys):
+    """That part reads sessions too, and holds none. Beside the long computations of other sessions one may be freed."""
+    from tests.other_process import other_process
+    from tests.schema.test_running import _HOLDS
+
+    session_dir, _key, nas_root = _ready(landed, "rhrest", prefix)
+    before = _files(session_dir)
+    capsys.readouterr()
+    with other_process(_HOLDS, prefix, "rest") as other:
+        other.hears()
+        assert _reclaim(session_dir, nas_root, prefix) == 1
+        assert "at the rest now" in _refusal(capsys.readouterr().out) and _files(session_dir) == before
+        other.tell()
+        assert other.ends() == 0
+    with other_process(_HOLDS, prefix, "signals") as other:
+        other.hears()
+        assert _reclaim(session_dir, nas_root, prefix) == 0
+
+
+def test_the_daemon_does_not_begin_the_rest_while_a_person_frees(landed, prefix):
+    from wl_xsavefile import daemon
+    from wl_xsavefile.archive import proof
+    from wl_xsavefile.running import AlreadyRunning
+
+    session_dir, _key, nas_root = _ready(landed, "rhrest2", prefix)
+    prove, seen = proof.prove_artifact, []
+
+    def proving(*args):
+        with pytest.raises(AlreadyRunning):
+            daemon.run_once(prefix=prefix, only="rest")
+        seen.append(True)
+        return prove(*args)
+
+    with patch.object(proof, "prove_artifact", proving):
+        assert _reclaim(session_dir, nas_root, prefix) == 0
+    assert seen == [True]
 
 
 def test_nothing_begins_to_read_a_session_that_is_being_freed(landed, prefix):

@@ -354,5 +354,5 @@ def test_the_daily_report_says_how_each_part_is_getting_on(sessions, prefix, tmp
     assert "both must" in both
     daemon.run_once(prefix=prefix)
     assert section() == ["- `rest`: last pass ended 0 min ago", "- `signals`: last pass ended 0 min ago"]
-    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=3)
+    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=3, minutes=1)
     assert section(later)[:2] == ["- **`rest`: no sign of life for 3 h**", "- **`signals`: no sign of life for 3 h**"]

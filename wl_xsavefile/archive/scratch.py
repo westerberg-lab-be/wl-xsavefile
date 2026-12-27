@@ -185,8 +185,24 @@ def free_session(
 
     The folder is held all the while (`archive/in_use.py::moving`), so no
     computation of another process begins on it, and `StillRead` is raised
-    where one is at it.
+    where one is at it. The daemon's part `rest` reads sessions as well, for
+    minutes and without holding them: it frees in a pass of its own, after
+    that. So a person's freeing keeps it from running, and is refused while
+    it does.
     """
+    from wl_xsavefile.running import AlreadyRunning, without
+
+    if freed_by == "person":
+        try:
+            with without("rest", prefix):
+                return _free_unread(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
+        except AlreadyRunning as exc:
+            raise StillRead(f"{session_dir}: {exc}, and may be reading it; try again when that pass has ended") from exc
+    return _free_unread(session_dir, key, nas_root, prefix=prefix, freed_by=freed_by)
+
+
+def _free_unread(session_dir: Path, key: dict, nas_root: Path, *, prefix: str, freed_by: str) -> int:
+    """`free_session`, unless a computation is reading the session."""
     from wl_xsavefile.archive.in_use import InUse, moving
 
     try:

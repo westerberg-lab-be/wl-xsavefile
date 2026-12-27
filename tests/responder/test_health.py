@@ -61,7 +61,7 @@ def test_a_part_of_the_daemon_that_stopped_degrades_the_verdict(scanned, monkeyp
     monkeypatch.setattr("wl_xsavefile.daemon.count_stale_jobs", lambda *a, **k: 3)
     values = {reading.key: reading.value for reading in build_health(root, prefix=prefix).readings}
     assert values["daemon_rest"] == values["daemon_signals"] == "last pass ended 0 min ago"
-    daemon_rows[part]["alive_at"] -= datetime.timedelta(hours=5)
+    daemon_rows[part]["alive_at"] -= datetime.timedelta(hours=5, minutes=1)
     health = build_health(root, prefix=prefix)
     assert health.verdict == "degraded"
     (featured,) = [reading for reading in health.readings if reading.featured]
@@ -76,7 +76,7 @@ def test_a_long_step_of_a_living_pass_is_no_fault(scanned, monkeypatch, daemon_r
     monkeypatch.setattr("wl_xsavefile.cli.report.scratch_headroom", lambda path: (2000, True))
     monkeypatch.setattr("wl_xsavefile.daemon.count_stale_jobs", lambda *a, **k: 0)
     now = daemon_rows["signals"]["alive_at"]
-    daemon_rows["signals"].update(doing="Signal", doing_since=now - datetime.timedelta(hours=9),
+    daemon_rows["signals"].update(doing="Signal", doing_since=now - datetime.timedelta(hours=9, minutes=1),
                                   unfinished_since=now - datetime.timedelta(hours=30))
     (said,) = [reading for reading in build_health(root, prefix=prefix).readings if reading.key == "daemon_signals"]
     assert said.value == "at Signal for 9 h" and not said.featured

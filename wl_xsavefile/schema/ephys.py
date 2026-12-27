@@ -854,8 +854,8 @@ _MADE_BY = re.compile(r"\.(\d+)-[0-9a-f]{8}\.h5(?:\.spool|\.partial)?$")
 
 
 def _clear_unnamed(key: dict) -> None:
-    """Remove from the folder of `key`'s segment what no row names and no process can still name: what a killed one left,
-    and a signal that was refused because what it was made of had changed meanwhile."""
+    """Remove from the folder of `key`'s segment what no row names and no process can still name: what a killed one
+    left, and a signal that was refused because what it was made of had changed meanwhile."""
     folder = signals_dir(_session_dir(key)) / key["system"] / key["segment_id"]
     left = [path for path in folder.glob("*") if (by := _MADE_BY.search(path.name)) and _ended(int(by[1]))]
     # The rows after the processes: one that has ended adds none.
