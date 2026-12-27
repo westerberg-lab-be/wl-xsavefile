@@ -9,7 +9,7 @@ import pytest
 from tests.nwb.signal_files import RATES, found, gaps_fit
 from wl_xsavefile.ephys.signal_file import Damaged, open_signal
 from wl_xsavefile.ephys.signals import BAND_ORDER, LOWPASS_ORDER
-from wl_xsavefile.nwb.signals import GAPS, GAPS_FIRST, STATES, Found, cut, filtering_words, join, safe_words
+from wl_xsavefile.nwb.signals import GAPS, GAPS_FIRST, STATES, Found, _empty, cut, filtering_words, join, safe_words
 from wl_xsavefile.nwb.trim import BlockSet
 
 ON = [385, 3, 386, 1]  # the electrode of each column, in no order
@@ -129,6 +129,22 @@ def test_what_a_gap_of_several_causes_says(tmp_path, segments, why):
     assert set(GAPS_FIRST) == set(GAPS)
     assert [one[2] for one in part.gaps] == [why]
     gaps_fit(_times(part), part.gaps, _blocks((1, 8.5)), 500)
+
+
+def test_a_cause_names_only_the_gap_it_lies_in():
+    # One that ends where a gap starts, or starts where it stops, is beside it.
+    causes = [(1.5, 2.5, "failed"), (2.5, 3.0, "between_segments"), (4.0, 4.5, "failed"), (6.0, 6.5, "not_recorded")]
+    held = [(0.0, 1.0), (2.75, 2.75), (3.0, 3.75), (4.75, 5.75), (6.75, 8.0)]
+    assert _empty(held, causes, _blocks((0, 8.25)), 0.25) == [
+        (1.25, 2.75, "failed"), (4.0, 4.75, "failed"), (6.0, 6.75, "not_recorded")]
+    assert _empty([(0.0, 1.0), (2.5, 3.0)], [(0.5, 1.25, "failed"), (2.5, 3.0, "failed")], _blocks((0, 3.25)), 0.25) == [
+        (1.25, 2.5, "not_recorded")]
+
+
+@pytest.mark.parametrize(("longer", "gaps"), [(0.5e-3, 0), (2e-3, 1)])
+def test_a_probe_clocks_error_makes_no_gap(longer, gaps):
+    """Half a thousandth of the period over it leaves neighbours, and two thousandths make a gap."""
+    assert len(_empty([(0.0, 1.0), (2.0 + longer, 5.0)], [], _blocks((0, 6)), 1.0)) == gaps
 
 
 @pytest.mark.parametrize("seed", range(40))
