@@ -403,15 +403,15 @@ def _signals_failed(daemon_module, prefix, case, key, replaced):
     from tests.positions import passed
     from tests.schema.signal_sessions import FEW
     from tests.schema.test_nwb_probes import _canonical
-    from wl_xsavefile.schema import ephys
+    from wl_xsavefile.schema import core, ephys
 
     dead = {"labels": dict.fromkeys(FEW, "dead")}
     for segment in (ephys.SegmentConfig & key & {"insertion_number": 2}).keys():
         for band in ("ap", "lf"):
             ephys.choose_preprocessing(segment, band, dead)
     # The other probe's LFP, in the second SpikeGLX file alone.
-    ephys.choose_preprocessing((ephys.SegmentConfig & key & {"insertion_number": 1}).keys(order_by="segment_id")[-1],
-                               "lf", dead)
+    placed = (ephys.SegmentConfig * core.Segment.proj("start_s") & key & {"insertion_number": 1}).to_dicts()
+    ephys.choose_preprocessing(max(placed, key=lambda row: row["start_s"]), "lf", dead)
     passed(daemon_module, prefix, key)
     return _canonical(daemon_module, prefix, key, f"frozen-{case}", [], selection_extra={
         "role": "canonical", "supersedes_activation_id": replaced["activation_id"]})
