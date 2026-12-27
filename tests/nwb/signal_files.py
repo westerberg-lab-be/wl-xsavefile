@@ -1,0 +1,48 @@
+"""Signal files as `ephys.Signal` leaves them on scratch, small, with values that tell the probe, the electrode and the
+time of each: for what copies them."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+from wl_xsavefile.ephys.params import checked
+from wl_xsavefile.ephys.signal_file import write
+from wl_xsavefile.ephys.signals import Kept
+from wl_xsavefile.nwb.signals import Found
+
+RATES = {"lfp": 500.0, "mua": 1000.0}
+BANDS = {"lfp": "preprocessing_lf", "mua": "preprocessing_ap"}
+
+
+def planted_uv(times, electrodes, seed: float, peak_uv: float = 100.0) -> np.ndarray:
+    """(times, electrodes): no two electrodes, and no two `seed`s, are alike."""
+    times, electrodes = np.asarray(times, dtype=float)[:, None], np.asarray(electrodes)[None, :]
+    return (peak_uv * np.sin(2 * np.pi * (1 + 0.01 * electrodes + seed) * times)).astype(np.float32)
+
+
+def found(folder: Path, kind: str, electrodes, start_s: float, stop_s: float, *, seed: float = 0.0,
+          gaps=(), peak_uv: float = 100.0, name: str = "a", labels=None, ppm: float = 0.0, **about) -> Found:
+    """The signal of one segment from `start_s` to `stop_s`, written, without the samples in `gaps`. `about` changes the
+    parameters and what the file says of its rate, clock and edges."""
+    rate_hz, electrodes = about.pop("rate_hz", RATES[kind]), np.asarray(electrodes)
+    step = (1 + ppm * 1e-6) / rate_hz
+    sample = np.arange(round((stop_s - start_s) / step))
+
+    def session_s(number):
+        return start_s + np.asarray(number) * step
+
+    edge_ms = about.pop("edge_ms", {"lfp": 6.0, "mua": 3.1}[kind])
+    lost = np.array([[round((a - start_s) / step), round((b - start_s) / step)] for a, b in gaps]).reshape(-1, 2)
+    for a, b in lost:
+        sample = sample[(sample < a) | (sample >= b)]
+    said = {"kind": kind, "rate_hz": rate_hz, "early_ms": about.pop("early_ms", {"lfp": 1.13, "mua": 0.74}[kind]),
+            "clock_method": about.pop("clock_method", "wave"), "clock_reason": about.pop("clock_reason", ""),
+            "parameters": json.dumps({**checked(BANDS[kind], {}), **checked(kind, {}), **about}), "software": "none"}
+    path = folder / f"{name}.{kind}.{seed}.h5"
+    uv = planted_uv(session_s(sample), electrodes, seed, peak_uv)
+    digest = write(path, [(slice(0, len(sample)), uv)], Kept(sample, lost, edge_ms), session_s, electrodes, said)
+    return Found(name, start_s, stop_s, path=path, digest=digest,
+                 labels=labels or {int(electrode): ("good", False) for electrode in electrodes})

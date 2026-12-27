@@ -1,0 +1,230 @@
+"""Which stretch of which signal a file gets, or why none (`nwb/signals.py`), from signal files and no database."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from tests.nwb.signal_files import found
+from wl_xsavefile.ephys.signal_file import Damaged, open_signal
+from wl_xsavefile.nwb.signals import GAPS, STATES, Found, cut, filter_steps, join, safe_words
+from wl_xsavefile.nwb.trim import BlockSet
+
+ON = [385, 3, 386, 1]  # the electrode of each column, in no order
+
+
+def _blocks(*intervals) -> BlockSet:
+    return BlockSet.of([{"start_s": a, "end_s": b} for a, b in intervals])
+
+
+def _times(part) -> np.ndarray:
+    out = []
+    for piece in part.pieces:
+        with open_signal(piece.path) as signal:
+            out.append(signal.times(piece.part))
+    return np.concatenate(out)
+
+
+# -- cut --------------------------------------------------------------------------------------------------------------
+
+
+def test_a_sample_at_a_blocks_start_is_in_it_and_one_at_its_end_is_not():
+    times = np.arange(10) * 0.5
+    assert cut(times, _blocks((1.0, 2.0))) == [slice(2, 4)]
+    assert cut(times, _blocks((1.0, np.nextafter(2.0, 3)))) == [slice(2, 5)]
+    assert cut(times, _blocks((np.nextafter(1.0, 2), 2.0))) == [slice(3, 4)]
+
+
+def test_each_block_has_its_own_stretch_and_one_without_a_sample_has_none():
+    times = np.concatenate([np.arange(0, 5, 0.5), np.arange(20, 25, 0.5)])
+    blocks = _blocks((-3, 1), (2, 3), (6, 19), (24, 99), (100, 101))
+    parts = cut(times, blocks)
+    assert parts == [slice(0, 2), slice(4, 6), slice(18, 20)]
+    kept = np.zeros(len(times), dtype=bool)
+    for part in parts:
+        kept[part] = True
+    np.testing.assert_array_equal(kept, blocks.contains(times))
+    assert cut(times, _blocks()) == [] and cut(times[:0], blocks) == []
+
+
+def test_a_search_of_a_file_reads_a_few_of_its_times(tmp_path):
+    """Eight hours of times are 230 MB."""
+    one = found(tmp_path, "mua", [0], 0, 60)
+
+    class Counted:
+        reads = 0
+
+        def __init__(self, stored):
+            self.stored = stored
+
+        def __len__(self):
+            return len(self.stored)
+
+        def __getitem__(self, k):
+            Counted.reads += 1
+            return self.stored[k]
+
+    with open_signal(one.path) as signal:
+        assert cut(Counted(signal.time_s), _blocks((10, 20), (30, 40))) == [slice(10_000, 20_000), slice(30_000, 40_000)]
+    assert Counted.reads < 80
+
+
+# -- what is joined ---------------------------------------------------------------------------------------------------
+
+
+def test_one_segment_and_two_blocks_give_two_pieces_and_no_gap(tmp_path):
+    part = join("lfp", "P", [found(tmp_path, "lfp", ON, 0, 20)], _blocks((2, 5), (8, 9)), {*ON, 7})
+    assert (part.state, part.reason, part.electrodes, part.gaps) == ("present", "", tuple(ON), ())
+    assert [piece.part for piece in part.pieces] == [slice(1000, 2500), slice(4000, 4500)]
+    assert (part.n_samples, part.rate_hz, part.edge_ms, part.early_ms) == (2000, 500.0, 6.0, 1.13)
+    assert (part.clock_method, part.clock_reason, part.reference) == ("wave", "", "none")
+    times = _times(part)
+    assert times[0] == 2.0 and times[-1] < 9 and np.all(np.diff(times) > 0)
+
+
+def test_a_block_across_two_segments_has_both_and_the_stretch_between_them(tmp_path):
+    segments = [found(tmp_path, "mua", ON, 11.5, 20, name="b"), found(tmp_path, "mua", ON, 0, 11, name="a")]
+    part = join("mua", "P", segments, _blocks((2, 5), (9, 15)), ON)
+    assert [(piece.path.name[0], piece.part) for piece in part.pieces] == [
+        ("a", slice(2000, 5000)), ("a", slice(9000, 11000)), ("b", slice(0, 3500))]
+    assert part.gaps == ((11.0, 11.5, "between_segments"),) and part.n_samples == 8500
+
+
+def test_what_was_lost_is_listed_inside_the_blocks_alone(tmp_path):
+    one = found(tmp_path, "lfp", ON, 1, 10, gaps=[(2, 3), (4, 5), (7, 8)])
+    part = join("lfp", "P", [one], _blocks((0, 2.5), (6, 7.5), (9, 12)), ON)
+    assert part.gaps == ((0, 1, "not_recorded"), (2, 2.5, "not_recorded"), (7, 7.5, "not_recorded"),
+                         (10, 12, "not_recorded"))
+    assert {why for _a, _b, why in part.gaps} <= set(GAPS)
+
+
+def test_the_largest_step_of_the_segments_is_the_probes(tmp_path):
+    segments = [found(tmp_path, "lfp", ON, 0, 5, peak_uv=3000), found(tmp_path, "lfp", ON, 6, 9, name="b", peak_uv=9000)]
+    part = join("lfp", "P", segments, _blocks((0, 9)), ON)
+    scales = [piece.scale_uv for piece in part.pieces]
+    assert scales[0] < scales[1] == part.scale_uv
+    # A segment that gives no sample has no say in it.
+    assert join("lfp", "P", segments, _blocks((0, 4)), ON).scale_uv == scales[0]
+
+
+def test_segments_whose_channels_come_in_another_order_are_put_in_the_firsts(tmp_path):
+    other = [1, 385, 386, 3]
+    part = join("lfp", "P", [found(tmp_path, "lfp", ON, 0, 5), found(tmp_path, "lfp", other, 6, 9, name="b")],
+                _blocks((0, 9)), ON)
+    assert part.electrodes == tuple(ON)
+    assert [piece.columns for piece in part.pieces] == [(0, 1, 2, 3), (1, 3, 2, 0)]
+
+
+def test_the_worse_of_two_clocks_edges_and_labels_is_the_probes(tmp_path):
+    good = {electrode: ("good", False) for electrode in ON}
+    segments = [
+        found(tmp_path, "lfp", ON, 0, 5, labels={**good, 3: ("dead", True), 1: ("out", False), 386: ("noise", True)}),
+        found(tmp_path, "lfp", ON, 6, 9, name="b", clock_method="header", clock_reason="no wave", edge_ms=7.0,
+              early_ms=1.0, labels={**good, 385: ("out", False), 386: ("dead", False)})]
+    part = join("lfp", "P", segments, _blocks((0, 9)), ON)
+    assert (part.clock_method, part.clock_reason, part.edge_ms, part.early_ms) == ("header", "no wave", 7.0, 1.13)
+    assert part.labels == {385: ("out", False), 3: ("dead", True), 386: ("dead", True), 1: ("out", False)}
+    first = join("lfp", "P", segments, _blocks((0, 5)), ON)
+    assert (first.clock_method, first.clock_reason, first.edge_ms) == ("wave", "", 6.0)
+    assert first.labels == segments[0].labels
+
+
+# -- why there is none ------------------------------------------------------------------------------------------------
+
+
+def _absent(part) -> tuple:
+    assert part.state in STATES
+    assert (part.pieces, part.gaps, part.electrodes, part.labels, part.n_samples) == ((), (), (), {}, 0)
+    assert (part.scale_uv, part.rate_hz, part.edge_ms, part.reference) == (None, None, None, "")
+    return part.state, part.reason
+
+
+def test_blocks_that_hold_no_sample(tmp_path):
+    one = found(tmp_path, "lfp", ON, 0, 5, gaps=[(1, 3)])
+    assert _absent(join("lfp", "P", [one], _blocks((1.5, 2.5), (6, 7)), ON)) == ("no_samples", "")
+
+
+def test_a_segment_without_a_signal_is_a_gap_where_another_has_one(tmp_path):
+    bad = Found("b", 6, 9, problem="too short")
+    part = join("lfp", "P", [bad, found(tmp_path, "lfp", ON, 0, 5)], _blocks((4, 8)), ON)
+    assert (part.state, part.reason) == ("present", "too short")
+    assert part.gaps == ((5, 6, "between_segments"), (6, 8, "failed"))
+
+
+def test_no_segment_with_a_signal():
+    bad, stimulated = Found("a", 0, 5, problem="bad"), Found("b", 6, 9, problem="stimulated", stimulated=True)
+    assert _absent(join("lfp", "P", [bad], _blocks((0, 9)), ON)) == ("failed", "bad")
+    assert _absent(join("lfp", "P", [stimulated], _blocks((0, 9)), ON)) == ("stimulated", "stimulated")
+    assert _absent(join("lfp", "P", [bad, stimulated, bad], _blocks((0, 9)), ON)) == ("failed", "bad; stimulated")
+
+
+def test_sites_that_changed_or_that_the_file_has_no_row_for(tmp_path):
+    segments = [found(tmp_path, "lfp", ON, 0, 5), found(tmp_path, "lfp", [385, 3, 386, 2], 6, 9, name="b")]
+    state, reason = _absent(join("lfp", "P", segments, _blocks((0, 9)), {*ON, 2}))
+    assert state == "sites_differ" and "changed" in reason
+    # A segment that gives no sample changes nothing.
+    assert join("lfp", "P", segments, _blocks((0, 5)), ON).state == "present"
+    for sites in ((), {385, 3, 386}):
+        state, reason = _absent(join("lfp", "P", segments[:1], _blocks((0, 9)), sites))
+        assert state == "sites_differ" and "electrode table" in reason
+
+
+def test_segments_that_do_not_belong_together(tmp_path):
+    first = found(tmp_path, "mua", ON, 0, 5)
+    other = found(tmp_path, "mua", ON, 6, 9, name="b", highpass_hz=250.0)
+    assert _absent(join("mua", "P", [first, other], _blocks((0, 9)), ON)) == (
+        "failed", "its SpikeGLX files were not all filtered alike")
+    slower = found(tmp_path, "mua", ON, 6, 9, name="e", rate_hz=990.0)
+    assert join("mua", "P", [first, slower], _blocks((0, 9)), ON).state == "failed"
+    # A label or a threshold is no other filter.
+    same = found(tmp_path, "mua", ON, 6, 9, name="c", labels=None, dead=-0.4)
+    assert join("mua", "P", [first, same], _blocks((0, 9)), ON).state == "present"
+    over = found(tmp_path, "mua", ON, 4.999, 9, name="d")
+    assert _absent(join("mua", "P", [first, over], _blocks((0, 9)), ON)) == (
+        "failed", "two of its SpikeGLX files overlap in session time")
+
+
+def test_a_file_that_is_not_the_one_written_stops_the_build(tmp_path):
+    one = found(tmp_path, "lfp", ON, 0, 5)
+    one.path.write_bytes(one.path.read_bytes()[:-1] + b"?")
+    with pytest.raises(Damaged):
+        join("lfp", "P", [one], _blocks((0, 9)), ON)
+
+
+# -- words ------------------------------------------------------------------------------------------------------------
+
+
+def test_the_filters_are_those_of_the_code():
+    """SpikeInterface's own order among them, which no parameter states."""
+    from wl_xsavefile.ephys import signals
+    from wl_xsavefile.ephys.params import checked
+
+    lfp = filter_steps("lfp", {**checked("preprocessing_lf", {}), **checked("lfp", {})}, "wave")
+    mua = filter_steps("mua", {**checked("preprocessing_ap", {}), **checked("mua", {})}, "header")
+    butterworth = {"design": "butterworth", "both_ways": True}
+    assert lfp == ({"kind": "align_channels"}, {"kind": "interpolate_bad_channels"},
+                   {"kind": "low_pass", "order": signals.LOWPASS_ORDER, "corners_hz": [200.0], **butterworth},
+                   {"kind": "downsample"})
+    assert mua == ({"kind": "align_channels"}, {"kind": "high_pass", "order": 5, "corners_hz": [300.0], **butterworth},
+                   {"kind": "interpolate_bad_channels"}, {"kind": "common_median_reference"},
+                   {"kind": "band_pass", "order": signals.BAND_ORDER, "corners_hz": [500.0, 5000.0], **butterworth},
+                   {"kind": "rectify"},
+                   {"kind": "low_pass", "order": signals.LOWPASS_ORDER, "corners_hz": [400.0], **butterworth},
+                   {"kind": "downsample"})
+    json.dumps([lfp, mua])
+    assert filter_steps("lfp", {"reference_mode": "none", "lfp_lowpass_hz": 1}, "rhs")[0]["kind"] != "align_channels"
+
+
+@pytest.mark.parametrize("words, safe", [
+    ("/Volumes/My Disk/lab x/run_t0.imec0.lf.bin: 3 bytes", "run_t0.imec0.lf.bin: 3 bytes"),
+    ("cannot read '/scratch/a/b.bin' (/scratch/a/c.meta)", "cannot read 'c.meta)"),
+    (r"C:\data\someone\b.bin is cut", "b.bin is cut"),
+    ("the path was cut at /Users/someone", "the path was cut at "),
+    ("the path was cut at /home/someone/x.bin", "the path was cut at /x.bin"),
+    ("10 uV/bit and 3/4 of 5 km/h", "10 uV/bit and 3/4 of 5 km/h"),
+    ("label channel 300, and this probe has 96", "label channel 300, and this probe has 96"),
+])
+def test_words_name_no_folder_of_a_machine(words, safe):
+    assert safe_words(words) == safe

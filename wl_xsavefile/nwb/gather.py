@@ -20,6 +20,7 @@ from wl_xsavefile.eye.span import eye_span
 from wl_xsavefile.listing import order
 from wl_xsavefile.nwb.describe import task_name
 from wl_xsavefile.nwb.eye_events import MEASUREMENTS
+from wl_xsavefile.nwb.signals import KINDS, Found, SignalPart, join, safe_words
 from wl_xsavefile.nwb.trim import BlockSet
 # Where the wall-clock time of t = 0 comes from is the session clock's to
 # answer (`timebase/clock.py`); these stay importable here, where
@@ -57,6 +58,10 @@ class Gathered:
     # `2026-09-30-nwb-probes-design.md` sections 3 and 5). See `_probes`.
     probes: list[dict] = dataclasses.field(default_factory=list)
     probe_notes: list[str] = dataclasses.field(default_factory=list)
+    # The LFP and the MUA of each of `probes`, in that order, or why the file
+    # has none (design spec `2026-12-25-neural-signals-design.md` sections 5
+    # and 9). No sample is in memory. See `_signals`.
+    signals: list[SignalPart] = dataclasses.field(default_factory=list)
     # The trials the canonical trial list leaves out: a number strobed again,
     # and one too large to store (design spec
     # `2026-10-01-runs-and-trials-design.md` sections 3.2 and 3.4); and, in a
@@ -289,6 +294,14 @@ def readiness(activation_key: dict) -> str | None:
         if len(pending):
             return (f"waiting on {table.__name__}: {len(pending)} key(s) of this session not yet computed, "
                     f"first {pending.keys()[0]}")
+    # The LFP and MUA of every probe an insertion was placed for, and before
+    # them its bad channels. One whose recording cannot give them has a row
+    # that says so and holds nothing back. A job that a fault of the machine
+    # stopped has none, and holds the file: it is tried again.
+    for name, waiting in (("Preprocessing", ephys.bands_waiting), ("Signal", ephys.signals_waiting)):
+        failed, to_come = waiting(session_key)
+        if failed or to_come:
+            return f"waiting on {name}: {to_come} of this session not yet computed, and {failed} whose job failed"
     return None
 
 
@@ -1156,12 +1169,7 @@ def _probes(key: dict, session_key: dict, run_rows: list[dict], stored) -> tuple
     from wl_xsavefile.schema import core, ephys
 
     montage_id = key["montage_id"]
-    segments = {
-        row["segment_id"]: row
-        for row in (core.Segment & session_key & {"system": "spikeglx"}).to_dicts()
-        if not _reversed(row, "end_s")
-        and any(row["start_s"] < run["end_s"] and row["end_s"] > run["start_s"] for run in run_rows)
-    }
+    segments = {row["segment_id"]: row for row in _under_runs(session_key, run_rows) if row["system"] == "spikeglx"}
     parts = [{**part, "problem": ephys.probe_problem(part["problem"])}
              for part in (ephys.ProbeCensus.Probe & session_key).to_dicts(order_by=("segment_id", "stream"))
              if part["segment_id"] in segments]
@@ -1232,6 +1240,66 @@ def _probes(key: dict, session_key: dict, run_rows: list[dict], stored) -> tuple
                          "the report is not joined")
     probes.sort(key=lambda probe: (probe["insertion_number"] is None, probe["insertion_number"] or 0, probe["serial"]))
     return probes, notes
+
+
+def _under_runs(session_key: dict, run_rows: list[dict]) -> list[dict]:
+    """The segments that the file's runs overlap, of every system, without one that ends before it starts."""
+    from wl_xsavefile.schema import core
+
+    return [row for row in (core.Segment & session_key).to_dicts(order_by=("start_s", "segment_id"))
+            if not _reversed(row, "end_s")
+            and any(row["start_s"] < run["end_s"] and row["end_s"] > run["start_s"] for run in run_rows)]
+
+
+def _signals(session_key: dict, probes: list[dict], run_rows: list[dict], extent: BlockSet,
+             people: dict[str, str]) -> list[SignalPart]:
+    """The LFP and the MUA of each of the file's probes (`nwb/signals.py`). Each signal file is read once whole, to know
+    it for the one that was written, and of its samples nothing is kept.
+
+    The signals are those of the probe's own insertion: a segment that spans a move has them under both. Raises
+    LookupError where a signal is not made yet. `readiness` waits for each."""
+    from wl_xsavefile.ephys.preprocessing import STIMULATED
+    from wl_xsavefile.events.rigrecords import without_people
+    from wl_xsavefile.schema import core, ephys
+
+    segments = _under_runs(session_key, run_rows)
+    recorded = {(row["segment_id"], row["probe_serial"]) for row in (ephys.ProbeCensus.Probe & session_key).to_dicts()}
+    out = []
+    for probe in probes:
+        number = probe["insertion_number"]
+        placed = {} if number is None else {
+            (row["system"], row["segment_id"]): row
+            for row in (ephys.SegmentConfig & session_key & {"insertion_number": number}).to_dicts()}
+        its = [row for row in segments if (row["system"], row["segment_id"]) in placed
+               or (row["system"] == "spikeglx" and (row["segment_id"], probe["serial"]) in recorded)]
+        for kind in KINDS:
+            if not any((row["system"], row["segment_id"]) in placed for row in its):
+                out.append(SignalPart(kind, probe["serial"], "not_placed", (
+                    "no insertion of this probe is known" if number is None else
+                    "the probe's sites are not known from its recording") + ", so its channels were never looked at"))
+                continue
+            found = []
+            for row in its:
+                about = {"segment": row["segment_id"], "start_s": float(row["start_s"]), "stop_s": float(row["end_s"])}
+                config = placed.get((row["system"], row["segment_id"]))
+                if config is None:
+                    found.append(Found(**about, problem=f"{row['segment_id']}: the probe's sites are not known"))
+                    continue
+                held = ephys.held_signal(config, kind)
+                made = (ephys.Signal & held).to_dicts() if held else []
+                if not made:
+                    raise LookupError(f"the {kind} of probe {probe['serial']} in {row['segment_id']} is not made yet")
+                if problem := made[0]["problem"]:
+                    found.append(Found(**about, problem=without_people(safe_words(problem), people),
+                                       stimulated=problem.startswith(STIMULATED)))
+                    continue
+                looked = {name: held[name] for name in ephys.Preprocessing.primary_key}
+                found.append(Found(
+                    **about, path=ephys.signal_path(held), digest=made[0]["digest"],
+                    labels={channel["electrode"]: (channel["label"], bool(channel["interpolated"]))
+                            for channel in (ephys.Preprocessing.Channel & looked).to_dicts()}))
+            out.append(join(kind, probe["serial"], found, extent, {site["electrode"] for site in probe["electrodes"]}))
+    return out
 
 
 def _changed_inside(serial: str, run_rows: list[dict], segments: dict[str, dict], recorded: list[dict]) -> list[int]:
@@ -1400,7 +1468,8 @@ def gather(activation_key: dict) -> Gathered:
     rig_tables["eye_map_log"] = eye_map_rows(map_log)
     if map_log is not None:
         condition_notes += [f"the rig's eye-map record, {problem}, so it is left out" for problem in map_log.problems]
-    rig_record = _rig_record(session_key, {row["run_number"] for row in run_rows}, session_people(session_dir))
+    people = session_people(session_dir)
+    rig_record = _rig_record(session_key, {row["run_number"] for row in run_rows}, people)
     if rig_record is not None:
         condition_notes += rig_record["change_notes"]
     if eye is not None:
@@ -1448,6 +1517,7 @@ def gather(activation_key: dict) -> Gathered:
         condition_notes=condition_notes,
         probes=probes,
         probe_notes=probe_notes,
+        signals=_signals(session_key, probes, run_rows, extent, people),
         trial_notes=(_trial_notes(session_key, run_rows) + _outside_runs_notes(key, session_key, activation["role"])
                      + _kiosk_notes(session_key)),
         rig_record=rig_record,
