@@ -435,7 +435,7 @@ def test_a_full_disk_leaves_neither_a_row_nor_a_file_and_is_tried_again(one, pre
 
     try:
         with monkeypatch.context() as patched:
-            patched.setattr(signal_file, "_stored", full)
+            patched.setattr(signal_file, "apart", full)
             (said,) = errors()
         assert "Signal" in said and "No space left" in said
         assert not ephys.Signal & _where(row) and len(_files(one)) == 1

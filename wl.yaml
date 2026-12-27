@@ -503,7 +503,10 @@ learnings:
       through the header, by another reader; and tests run side
       by side, each worker with its own database, hiding that two of them met
       other files' rows on CI, so the suite runs once in one process before a
-      merge that adds database tests.
+      merge that adds database tests; and HDF5 killing the process on a full
+      disk, so free space is checked first and the file is written in a
+      process of its own (archive/room.py), while a test that replaces the
+      library with a function that raises proves nothing about the library.
 
 tools:
   - name: kiosk-lane-whole-lines
