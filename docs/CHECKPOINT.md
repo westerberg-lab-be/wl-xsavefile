@@ -1,24 +1,23 @@
 # Where this build actually is
 
-**Last updated 2026-12-26**, describing `main` at `4cc61cce`: the merge of `feat/probe-clocks`, after `7379366b`, the merge
-of `chore/remove-aliases`.
-- **Every Neuropixels probe on the session's clock, neural signals part 1** (`handoffs/2026-12-25-probe-clocks.md`): a
-  probe's samples are placed by the 1 Hz wave that it shares with the recording card on P0.7. A probe that was placed
-  without the wave, or doubtfully, is named in the listing and the daily report. The board with that input isn't built,
-  and a real recording has to confirm it (`hardware-checks.md`, row 44).
-- **The import names `wl_xpreproc` and `wl_preproc` are gone.** `/processing/wl_xpreproc` stays readable, since the NWB files
-  of layouts 1 to 3 carry it.
-- Tests: `7379366b`'s files passed on CI (`gh run view 51910012180`: 5686 passed, 43 skipped, 1 xfailed). With the probe
-  clocks, the full suite passed on a Linux workstation at `fb9b6f5d` (5930 passed, 85 skipped, 1 xfailed); after it came only
-  `main`'s own last fix to one test, and documents. The tests that need the reference recordings passed on `3616d432`, which
-  holds all of it (806 passed, 1 xfailed). CI runs on this push.
+**Last updated 2026-12-27**, describing `main` at `592dbd4f`: the merge of `feat/neural-filters`.
+- **Every probe is read, filtered and looked over for bad channels, neural signals part 2**
+  (`handoffs/2026-12-26-reading-and-filtering.md`): `ephys.Preprocessing` holds each channel's label, and
+  `ephys.filtered_recording` gives the filtered samples to the parts that follow. The labels have only met synthetic
+  noise; a real recording has to confirm them (`hardware-checks.md`, row 45).
+- **A job that a disk or network fault stopped is tried again after an hour,** for the two tables that read whole raw
+  files, and the daily report names every job that failed.
+- Tests: in one process on CI, 6145 passed and one failed (`gh run view 51958405975`, `9626c550`): a test that counted other
+  files' failed jobs. It is corrected (`c8ba87d0`), and passed after files that leave such jobs. After it came only
+  documents. With the reference recordings: 806 passed, 1 xfailed. CI runs on this push.
 - Next, in order:
   1. **The raw-data storage and tape** (design approved 2026-12-25, eight parts): parts 1 to 3 are on
-     `main`. Part 4, wl.works' pages, waits for the owner's answers there; parts 5 to 8 wait for others' formats or the
-     drive.
+     `main`. Part 4, wl.works' pages, can be built: the owner answered its questions on 2026-12-26. Parts 5 to 8 wait for
+     others' formats or the drive.
   2. **The half of Phase 2b that needs no GPU: recording readers, filtering, LFP and multiunit activity.** The owner
-     approved the design on 2026-12-25; part 1, each probe's own clock, is on `main`; part 2, reading and filtering, is on
-     `feat/neural-filters`, in review; then LFP and MUA, and the data file. Spike sorting follows. Packaging the stages in containers waits for the server.
+     approved the design on 2026-12-25; parts 1 and 2, the probes' clocks and the filters, are on `main`; part 3, LFP
+     and MUA, is being built on `feat/lfp-mua`; then the data file. Spike sorting follows. Packaging the stages in
+     containers waits for the server.
   3. The kiosk end-to-end test, on wl-xcon's sample, which comes when its `kiosk-pump-v4` is on its `main`.
 - Not placed in that order yet:
   - A nidq file that arrives after its session landed (below, under `edc8b584`).
@@ -32,6 +31,21 @@ of `chore/remove-aliases`.
 
 **The entries below name this package as it was when each was written**: wl-xpreproc (`wl_xpreproc`, `wlxpp`) until
 2026-12-24, and wl-preproc (`wl_preproc`, `wlpp`) until 2026-12-06.
+
+**Before that, `4cc61cce`**: the merge of `feat/probe-clocks`, after `7379366b`, the merge
+of `chore/remove-aliases`.
+- **Every Neuropixels probe on the session's clock, neural signals part 1** (`handoffs/2026-12-25-probe-clocks.md`): a
+  probe's samples are placed by the 1 Hz wave that it shares with the recording card on P0.7. A probe that was placed
+  without the wave, or doubtfully, is named in the listing and the daily report. The board with that input isn't built,
+  and a real recording has to confirm it (`hardware-checks.md`, row 44).
+- **The import names `wl_xpreproc` and `wl_preproc` are gone.** `/processing/wl_xpreproc` stays readable, since the NWB files
+  of layouts 1 to 3 carry it.
+- Tests: `7379366b`'s files passed on CI (`gh run view 51910012180`: 5686 passed, 43 skipped, 1 xfailed). With the probe
+  clocks, the full suite passed on a Linux workstation at `fb9b6f5d` (5930 passed, 85 skipped, 1 xfailed); after it came only
+  `main`'s own last fix to one test, and documents. The tests that need the reference recordings passed on `3616d432`, which
+  holds all of it (806 passed, 1 xfailed). CI: one older test did
+  not know the tier of a session without the sync box; corrected in `083b60df`, on which CI is green
+  (`gh run view 51957244722`: 5971 passed, 44 skipped, 1 xfailed).
 
 **Before that, `c954ff8e`**: the merge of `feat/nas-leaving`, after `8415bab1`, the merge
 of `fix/ni-lines`.
