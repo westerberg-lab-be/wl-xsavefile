@@ -130,7 +130,8 @@ signal is its neighbours').
 - **`SignalAbsent`** has `state` and `reason`: a state of the table, or `older_layout`, `no_probe` or `unknown_group`. It is no
   `ReadRefused`, since nothing is wrong with the file.
 - The frozen files are `docs/fixtures/nwb/v8/signals` (all `present`, with lost samples and a restart) and `signals-failed`
-  (`insertion-1`'s LFP `partial` and its MUA `present`, `insertion-2`'s two `failed`). They have both clock methods. `expected.json` has a digest of every signal's samples.
+  (`insertion-1`'s LFP `partial` and its MUA `present`, `insertion-2`'s two `failed`). They have both clock methods. No gap
+  in them is `not_inserted` or `position_uncertain`: both probes are in place throughout. `expected.json` has a digest of every signal's samples.
 
 ## The listing, for wl.works
 

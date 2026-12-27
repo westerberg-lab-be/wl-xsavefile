@@ -157,3 +157,16 @@ def test_what_starts_just_after_its_run_is_in_it_however_it_was_stored():
     run_start, run_stop = 12.34564, 20.00006
     assert event_inside(12.3456, run_start, run_stop) and event_inside(20.0001, run_start, run_stop)
     assert not event_inside(12.3455, run_start, run_stop) and not event_inside(20.0002, run_start, run_stop)
+
+
+def test_the_room_a_file_needs_counts_plain_arrays_too():
+    """Hours of eye samples are one array, and no iterator."""
+    from pynwb import TimeSeries
+
+    from wl_xsavefile.nwb.session import new_file
+    from wl_xsavefile.nwb.write import _uncompressed
+
+    nwb = new_file(SESSION)
+    nwb.add_acquisition(TimeSeries(name="gaze", data=np.zeros((1000, 2), np.float32), timestamps=np.arange(1000.0),
+                                   unit="degrees"))
+    assert _uncompressed(nwb) == _uncompressed(new_file(SESSION)) + 1000 * (2 * 4 + 8)
