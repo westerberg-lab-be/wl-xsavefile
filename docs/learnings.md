@@ -575,3 +575,13 @@ agreed with the list.
 - **Cost:** none; the first program to read the file met it before the layout was published (2026-12-27).
 - **Rule:** make such a list from the values that are there, and test it as a rule over made-up sessions: whatever is longer than
   one sampling period and has no value is in it, and no value is.
+
+## What a filter leaves of a flat channel is another number on each processor
+
+A high-pass takes a constant channel to about 1e-12 uV, not to 0. A rule that divides by the median of all channels then
+compares rounding with rounding, and a probe that recorded nothing had "dead" channels on two computers and some "noise"
+ones on GitHub's.
+
+- **Cost:** one three-hour run on GitHub, 2026-12-27. No probe with a live median was labelled wrongly.
+- **Rule:** set what counts as flat to exactly 0 before it is compared. Test it with planted rounding, one waveform in two
+  strengths: independent noise on each channel showed nothing.

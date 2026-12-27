@@ -12,6 +12,7 @@ from scipy.signal import butter, resample, sosfilt
 from spikeinterface.core import NumpyRecording
 
 from tests.ephys.recorded_run import AP_BIT_UV, write_run
+from wl_xsavefile.ephys import chain
 from wl_xsavefile.ephys.chain import Labels, NoSites, NothingLeft, NothingRecorded, TooShort, filtered, find_labels
 from wl_xsavefile.ephys.params import NotBuilt, PreprocessingApParams, PreprocessingLfParams
 from wl_xsavefile.ephys.reader import open_probe
@@ -133,8 +134,6 @@ def test_a_channel_dead_for_a_part_of_the_file_is_what_it_was_for_most_of_it(sha
 ])
 def test_a_channel_bad_in_most_stretches_is_bad_whatever_it_was_called(monkeypatch, votes, said):
     """Dead in five and noisy in five is bad in ten, and never "good". Neither does the order of the stretches count."""
-    from wl_xsavefile.ephys import chain
-
     said_so = [label for label, times in votes.items() for _ in range(times)]
     for order in (said_so, said_so[::-1]):
         left = iter(order)
@@ -200,8 +199,6 @@ def test_a_recording_with_40_gaps_keeps_its_labels(rate_hz, params):
 
 def _stretches(monkeypatch, uv, params=AP) -> list[tuple[int, int]]:
     """What `find_labels` judged, in samples."""
-    from wl_xsavefile.ephys import chain
-
     judged = []
 
     class Watched:
@@ -267,6 +264,15 @@ def test_a_flat_probe_is_dead_and_nothing_can_be_made_of_it():
     assert set(labels.label) == {"dead"}
     with pytest.raises(NothingLeft):
         filtered(recording, AP, labels)
+
+
+def test_what_rounding_leaves_of_a_flat_probe_is_not_judged():
+    """The high-pass leaves about 1e-12 uV of a flat channel, and what exactly is the processor's: GitHub's called some
+    channels noise that two other computers called dead (2026-12-27)."""
+    strength = np.full(N, 1e-12)
+    strength[::10] = 5e-12
+    left = np.random.default_rng(0).normal(size=(AP_HZ // 2, 1)) * strength
+    assert set(chain._judged(left, AP_HZ, AP).tolist()) == {1}
 
 
 def test_a_person_overrides_what_was_found():

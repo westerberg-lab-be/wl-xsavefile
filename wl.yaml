@@ -512,7 +512,9 @@ learnings:
       process of its own (archive/room.py), while a test that replaces the
       library with a function that raises proves nothing about the library;
       and a file's list of gaps made from what was lost, which said nothing
-      of the values left out beside it, so make it from the values there.
+      of the values left out beside it, so make it from the values there;
+      and a filter leaving rounding of a flat channel that differs between
+      processors, so a flat channel is set to 0 before any comparison.
 
 tools:
   - name: kiosk-lane-whole-lines

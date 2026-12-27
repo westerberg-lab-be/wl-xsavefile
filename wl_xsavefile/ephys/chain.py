@@ -165,6 +165,9 @@ def _judged(traces: np.ndarray, rate_hz: float, params: PreprocessingApParams | 
                 some, rate_hz, psd_hf_threshold=params.psd_hf_threshold, dead_channel_thr=params.dead,
                 noisy_channel_thr=params.noisy, outside_channel_thr=params.outside, outside_channels_location="top")
 
+    # What a filter leaves of a flat channel is rounding, another on each processor, and must not be compared.
+    flat = np.ptp(traces, axis=0) < _FLAT_UV
+    traces = np.where(flat, 0, traces)
     codes = judge(traces)
     inside = codes != _OUT
     if inside.any() and not inside.all():
@@ -172,7 +175,7 @@ def _judged(traces: np.ndarray, rate_hz: float, params: PreprocessingApParams | 
         # The top is found once: a second look at a shorter probe would only take more off it.
         codes[inside] = np.where(again == _OUT, codes[inside], again)
     # Where the median is flat, no channel differs from it.
-    codes[(codes == 0) & (np.ptp(traces, axis=0) < _FLAT_UV)] = 1
+    codes[(codes == 0) & flat] = 1
     return codes
 
 
