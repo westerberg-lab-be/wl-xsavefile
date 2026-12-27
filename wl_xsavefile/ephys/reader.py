@@ -69,6 +69,11 @@ class SitesDisagree(ValueError):
     the wrong electrodes look like any others."""
 
 
+#: An LF file has one sample for so many of the AP file, by one converter's clock, and so far apart (a millionth) their
+#: headers' rates may be.
+_LF_ONE_IN, _RATES_AGREE = 12, 1e-6
+
+
 def open_probe(nidq_bin: Path, stream: str, band: Literal["ap", "lf"]) -> BaseRecording:
     """The probe `stream` ("imec0") of the run whose NI file is `nidq_bin`: its AP or its LF band in float32
     microvolts, without the SY channel.
@@ -101,6 +106,11 @@ def open_probe(nidq_bin: Path, stream: str, band: Literal["ap", "lf"]) -> BaseRe
         _whole(meta, fields)
         gains = _uv_per_bit(meta, fields, probe, file_band)
         rate_hz = positive_number(fields, "imSampRate", meta)
+        if file_band == "lf":
+            ap_rate_hz = positive_number(ap_fields, "imSampRate", ap_meta)
+            if abs(rate_hz * _LF_ONE_IN / ap_rate_hz - 1) > _RATES_AGREE:
+                raise Unreadable(f"{meta.name}: its rate, {rate_hz} Hz, is not a twelfth of the AP file's, {ap_rate_hz} "
+                                 "Hz, so when its samples were is not known")
         part_number = fields.get("imDatPrb_pn")
         electrodes = _electrodes(probe, part_number)
     except (SitesDisagree, Unreadable):

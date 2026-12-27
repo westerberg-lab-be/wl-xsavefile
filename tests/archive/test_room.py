@@ -1,0 +1,92 @@
+"""`archive/room.py`: what stands between HDF5 and a disk that fills."""
+
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from wl_xsavefile.archive.room import apart, require_room
+
+GB = 10 ** 9
+
+
+@pytest.fixture
+def free(monkeypatch):
+    """Sets how much the disk has left."""
+    def set_to(n_bytes: int) -> None:
+        monkeypatch.setattr(shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(100 * GB, 0, n_bytes))
+
+    return set_to
+
+
+@pytest.mark.parametrize(("n_bytes", "margin", "needed"), [
+    (5 * GB, None, 6 * GB), (0, None, GB), (20 * GB, None, 21 * GB), (40 * GB, None, 42 * GB),
+    (5 * GB, 0, 5 * GB), (5 * GB, 7, 5 * GB + 7)])
+def test_what_is_to_be_written_and_the_margin_must_be_free(tmp_path, free, n_bytes, margin, needed):
+    """A gigabyte, or a twentieth where that is more."""
+    free(needed + 1)
+    require_room(tmp_path, n_bytes, margin)
+    free(needed)
+    with pytest.raises(OSError, match="6.0 GB" if needed == 6 * GB else "free") as raised:
+        require_room(tmp_path, n_bytes, margin)
+    assert raised.value.errno == errno.ENOSPC
+
+
+def _sum(a, b):
+    print("not the answer", flush=True)
+    return a + b, os.getpid()
+
+
+def _fault(error):
+    raise error
+
+
+class _OwnFault(Exception):
+    def __reduce__(self):
+        raise TypeError("cannot be sent")
+
+
+def test_a_function_runs_in_a_process_of_its_own_and_answers():
+    total, pid = apart(_sum, 2, 3)
+    assert total == 5 and pid != os.getpid()
+
+
+def test_the_callers_own_script_is_not_run_again(tmp_path):
+    """As `multiprocessing` would, where the script does not guard its `__main__`."""
+    script = tmp_path / "script.py"
+    script.write_text("import operator\nfrom wl_xsavefile.archive.room import apart\n"
+                      "print('ran', apart(operator.add, 2, 3))\n")
+    root = str(Path(__file__).parents[2])
+    ended = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                           env={**os.environ, "PYTHONPATH": root})
+    assert (ended.stdout, ended.returncode) == ("ran 5\n", 0), ended.stderr
+
+
+def test_what_it_raises_is_raised_here():
+    with pytest.raises(OSError, match="Input/output") as raised:
+        apart(_fault, OSError(errno.EIO, "Input/output error"))
+    assert raised.value.errno == errno.EIO
+    with pytest.raises(RuntimeError, match="KeyError"):
+        apart(_raises_what_cannot_be_sent)
+
+
+def _raises_what_cannot_be_sent():
+    raise _OwnFault("KeyError of a kind")
+
+
+def test_a_process_that_dies_is_an_oserror_that_says_of_what():
+    with pytest.raises(OSError, match="SIGSEGV"):
+        apart(_killed, signal.SIGSEGV)
+    with pytest.raises(OSError, match="7"):
+        apart(os._exit, 7)
+
+
+def _killed(by):
+    os.kill(os.getpid(), by)

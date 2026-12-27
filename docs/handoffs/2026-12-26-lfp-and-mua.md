@@ -42,14 +42,24 @@ to compare its digest; after that only what `read` asks for is loaded.
 - **Freeing scratch waits for them**, by a condition of its own, `signals_made`, which says how many failed and how many
   have not run. A force overrides it. Freeing removes the rows with the session and then the folder; a restored session
   has both made again. A folder left without its session is named by the command and by the daily report.
-- **Every sample has its own session time**, by its probe's clock. A row refers to its `ProbeClock` row, so a clock that
-  is made again takes the signal along, and the next pass makes it by the new one.
+- **Every sample has its own session time**, by its probe's clock and then its system's. A row refers to its `ProbeClock`
+  row and to its `timebase.SystemTimebase` row, so either one made again takes the signal along, and the next pass
+  makes it by the new one. A `Segment` made again always did, through `Preprocessing`.
 - **A gap is left out**, with `edge_ms` on each side: no sample there, no line across it. `Signal.Gap` has it.
-  `edge_ms` at a segment's two ends is kept and only stated.
+- **At a segment's two ends** the first and the last value are taken to have stood on outside it, as beside a gap. The
+  samples within `edge_ms` of an end are kept, and are not to be trusted.
+- **A row that goes leaves its file until the session is freed** where the signal is no longer made: its filters were
+  deleted by hand, or another set was chosen. Where the signal is made again it takes the same name and replaces the
+  file: a clock made again, a restored session. A corrected link deletes its files itself.
+- **A disk that fills** is an OSError, tried again after an hour. HDF5 2.0 ends its process with a segmentation fault
+  there. So a signal is begun only with room for all of it uncompressed and a margin of 1 GB or 5%
+  (`archive/room.py::require_room`), and its HDF5 file is written in a process of its own (`apart`), a quarter of a
+  second for each. Both are for any writer of HDF5, the data file's too.
 - **Which row holds** follows the filters: a person's choice of other filters makes a second signal, and the first stays
   with its file until the session is freed. A change of the lab's defaults leaves what is made.
 - **A `problem`** is the recording's own: the filters' (copied), a recording that changed since, or no sample clear of the
-  gaps. The daily report has a section for those that are not the filters'.
+  gaps. An LF file whose rate is not a twelfth of the AP file's, to a millionth, is a problem of the LF band's
+  filters. The daily report has a section for those that are not the filters'.
 - **Files that are gone and faults of the machine** raise, leave neither a row nor a file, and are tried again after an
   hour, as for `Preprocessing`.
 
@@ -77,17 +87,19 @@ One hour of one synthetic Neuropixels 1.0 (384 channels, 83 GB of AP and 6.9 GB 
   slow wave, repeated, so a real one may compress otherwise. While a signal is made, its values stand in a second file
   of 32-bit numbers: about 2.8 GB for an hour of LFP and 5.5 GB for an hour of MUA.
 
-- **Onset:** a sudden step shows a tenth of its height 1.10 ms early in the LFP's filter (1.13 ms in the LF band of a
-  Neuropixels 1.0) and 0.73 ms (0.74) in the MUA's, and is on time at half its height. `early_ms` in each row and file.
+- **Onset:** a sudden step shows a tenth of its height 1.13 ms early in the LFP and 0.74 ms in the MUA, and is on
+  time at half its height. `early_ms` in each row and file.
 - **A change reaches** 6.03 ms in the LFP and 3.10 ms in the MUA, to 1% (`edge_ms`).
 - **A 40 Hz sine** keeps its height to 1% and its phase to 0.1 ms.
-- **Beside a gap** less than 0.2 uV is left in the LFP and about 0.04 uV in the MUA, with an offset of 1 mV on the channel.
+- **Beside a gap and at a segment's two ends**, from `edge_ms` on, less than 0.2 uV is left in the LFP and about 0.04 uV in
+  the MUA, on channels that stand 1 mV off. At the ends of channels that stand
+  5 mV off it is 0.17 and 0.06 uV.
 - **How the work is cut** changes a value by half a stored step at most, and by up to 0.05 uV within `edge_ms` of the
   file's ends.
 
 ## Chosen on the way, and what each costs if wrong
 
-- **The smallest stored step is 0.02 uV.** The median, in 32-bit numbers, moves a quiet value by up to 0.005 uV with the
+- **The smallest stored step is 0.02 uV.** The median, in 32-bit numbers, moves a quiet value by up to 0.008 uV with the
   cut. If wrong: a signal under 0.6 mV at its peak is kept a little coarser than 16 bits allow.
 - **A signal's low-pass may be 0.4 of its rate at most.** If wrong: another set needs the limit in `params.py` changed.
 - **No `by_default` column.** Only the lab's sets exist, and the first signal made of the held filters holds. If a person
@@ -110,7 +122,9 @@ One hour of one synthetic Neuropixels 1.0 (384 channels, 83 GB of AP and 6.9 GB 
 ## What plan 4 needs
 
 - `held_signal`, then the row's `problem`, `rate_hz`, `edge_ms`, `early_ms` and `Gap`; then `open_signal`.
-- The file's attributes `kind`, `parameters` (the filters' and the signal's, as JSON), `software`, `clock_method`,
+- The file's attributes `kind`, `parameters` (the filters' and the signal's, as JSON), `filters` (each step done,
+  in its order, with kind, order, corners and that it runs both ways, as JSON), `reference`, `version` (this package's),
+  `software` (SpikeInterface's), `clock_method`,
   `clock_reason`, `source_rate_hz`, `rate_hz`, `scale_uv`, `edge_ms`, `early_ms`. `source_rate_hz` is the recording's.
 - Each electrode's `label` and `interpolated` are in `ephys.Preprocessing.Channel`, for each band apart.
 - **An NWB file must copy the samples before the session is freed.** `signals_made` waits for the signals and not for

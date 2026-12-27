@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import io
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -138,14 +139,102 @@ def test_a_write_that_fails_leaves_no_file(tmp_path, error):
 @pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"),
                                    RuntimeError("Can't decrement id ref count (file write failed: errno = 28)")])
 def test_a_disk_that_fills_while_hdf5_writes_is_a_fault_of_the_machine(tmp_path, monkeypatch, error):
-    """HDF5 says so by a RuntimeError now and then, which the daemon would not try again."""
+    """HDF5 says so by a RuntimeError now and then, which the daemon would not try again. **That it says so at all is not
+    tested here:** the next test is of HDF5 itself."""
     def full(*_args, **_said):
         raise error
 
-    monkeypatch.setattr(signal_file, "_stored", full)
+    monkeypatch.setattr(signal_file, "apart", full)
     with pytest.raises(OSError):
         _written(tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("share", [0.4, 0.7, 0.95])
+def test_a_file_that_hdf5_cannot_finish_costs_its_process_and_not_this_one(tmp_path, share):
+    """HDF5 2.0 with h5py 3.16 ends its process with a segmentation fault when a write fails. Here the system allows no
+    file over a size, which fails at the same place as a full disk and needs none. One channel, so that the numbers
+    beside the values make the HDF5 file larger than the spool."""
+    script = textwrap.dedent(f"""
+        import resource
+        from pathlib import Path
+        from tests.ephys.test_signal_file import _signal, _written
+
+        uv, kept = _signal(100_000, 8)
+        uv, folder = uv[:, :1], Path({str(tmp_path)!r})
+        path, _digest = _written(folder / "whole", uv, kept)
+        most = path.stat().st_size
+        assert uv.nbytes < most * {share}
+        resource.setrlimit(resource.RLIMIT_FSIZE, (int(most * {share}), resource.RLIM_INFINITY))
+        try:
+            _written(folder / "cut", uv, kept)
+        except OSError as error:
+            print("told:", error)
+        assert list((folder / "cut").iterdir()) == []
+        """)
+    ended = _run(script)
+    assert (ended.returncode, ended.stdout[:5]) == (0, "told:"), ended.stderr
+
+
+def test_on_a_disk_that_is_too_small_nothing_is_begun(tmp_path, monkeypatch):
+    """Six bytes for each value, for the spool and the file, and sixteen for when it was; and once the values are
+    spooled, what the file alone takes."""
+    asked = []
+
+    def room(folder, n_bytes, margin):
+        asked.append((folder, n_bytes, margin))
+        if len(asked) == refused:
+            raise OSError(errno.ENOSPC, "too little")
+
+    monkeypatch.setattr(signal_file, "require_room", room)
+    uv, kept = _signal()
+    for refused in (1, 2):
+        asked.clear()
+        begun = []
+
+        def pieces(begun=begun):
+            begun.append(1)
+            yield from _pieces(uv)
+
+        with pytest.raises(OSError, match="too little"):
+            _written(tmp_path, uv, kept, pieces=pieces(), margin=5)
+        assert len(begun) == refused - 1 and list(tmp_path.iterdir()) == []
+        assert asked == [(tmp_path, 6 * uv.size + 16 * len(uv) + 16, 5), (tmp_path, 2 * uv.size + 16 * len(uv) + 16, 5)][
+            :refused]
+
+
+@pytest.mark.skipif(shutil.which("unshare") is None, reason="a small disk needs Linux")
+@pytest.mark.parametrize("checked", [True, False])
+def test_a_small_disk_that_is_really_full(tmp_path, checked):
+    """With the check, and with another writer that takes the room after it."""
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    script = textwrap.dedent(f"""
+        from pathlib import Path
+        from tests.ephys.test_signal_file import _signal, _written
+        from wl_xsavefile.ephys import signal_file
+
+        if not {checked}:
+            signal_file.require_room = lambda *_args: None
+        uv, kept = _signal(100_000, 8)
+        try:
+            _written(Path({str(disk)!r}), uv[:, :1], kept, margin=0)
+        except OSError as error:
+            print("told:", error.errno, error)
+        assert list(Path({str(disk)!r}).iterdir()) == []
+        """)
+    mounted = ["unshare", "-rm", "sh", "-c", f"mount -t tmpfs -o size=1m disk '{disk}' && exec \"$@\"", "sh"]
+    if subprocess.run([*mounted, "true"], capture_output=True).returncode:
+        pytest.skip("this system lets nobody make a small disk")
+    ended = _run(script, mounted)
+    assert (ended.returncode, ended.stdout[:5]) == (0, "told:"), ended.stderr
+    assert ("free" in ended.stdout) == checked
+
+
+def _run(script: str, before=()) -> subprocess.CompletedProcess:
+    root = Path(__file__).parents[2]
+    return subprocess.run([*before, sys.executable, "-c", script], cwd=root, env={**os.environ, "PYTHONPATH": str(root)},
+                          capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("at", ["fsync", "replace"])
@@ -170,15 +259,14 @@ def test_the_file_and_then_its_folder_are_put_on_the_disk(tmp_path, monkeypatch)
 
 
 def test_a_file_that_does_not_hold_what_was_written_never_gets_its_name(tmp_path, monkeypatch):
-    stored = signal_file._stored
+    apart = signal_file.apart
 
-    def other(path, *args):
-        written = stored(path, *args)
+    def other(stored, path, *args):
+        apart(stored, path, *args)
         with h5py.File(path, "r+") as file:
             file["signal"][1200, 30] += 1
-        return written
 
-    monkeypatch.setattr(signal_file, "_stored", other)
+    monkeypatch.setattr(signal_file, "apart", other)
     with pytest.raises(OSError, match="does not hold what was written"):
         _written(tmp_path)
     assert list(tmp_path.iterdir()) == []

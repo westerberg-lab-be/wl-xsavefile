@@ -549,3 +549,18 @@ layout has as floats, and the reader refused the file. Every other fixture had t
 
 - **Cost:** none; the reader's first test met it (2026-12-27).
 - **Rule:** a writer makes a column's kind itself (`float(...)`), and a test gives it whole numbers.
+
+## A write that fails inside HDF5 kills the process
+
+HDF5 2.0.0 with h5py 3.16.0 ends its process with a segmentation fault when a write fails, on macOS and Linux: no
+exception, no `finally`, and a daemon's job stays `reserved`. The tests had a function that raised put in HDF5's place, and
+so said that a full disk was an OSError.
+
+- **Cost:** none; a review filled a real disk before the merge (2026-12-27). It would have ended the daemon in the middle
+  of a pass, and left the job standing for a day.
+- **Rule:** ask for the room before HDF5 opens a file, uncompressed, and write it in a process of its own
+  (`archive/room.py`). A test that replaces a library with a function that raises proves nothing about the library. Its
+  own failure is had without a small disk: `resource.setrlimit(resource.RLIMIT_FSIZE, ...)` in a child process fails the
+  write inside it (`tests/ephys/test_signal_file.py`).
+- `multiprocessing` with "spawn" runs the caller's own script again in the child where that has no `__main__` guard.
+  `subprocess` with `-c` does not.

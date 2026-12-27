@@ -15,14 +15,13 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from wl_xsavefile.archive.room import apart, require_room
 from wl_xsavefile.contracts.done import blake3_file
 from wl_xsavefile.ephys.signals import Kept, step_uv
+from wl_xsavefile.ephys.storing import CHUNKS_AT_ONCE, chunk_of, parts, stored
 
 #: The layout's number, for a reader of a later one.
 _LAYOUT = 1
-_CHUNK_CHANNELS = 32
-#: Samples written and compared at a time: whole chunks of them.
-_CHUNKS_AT_ONCE = 60
 _DATASETS = ("signal", "time_s", "sample", "gaps_s", "electrode")
 
 
@@ -32,25 +31,31 @@ class Damaged(ValueError):
 
 def write(path: Path, pieces: Iterable[tuple[slice, np.ndarray]], kept: Kept,
           session_s: Callable[[np.ndarray], np.ndarray], electrodes: np.ndarray,
-          attrs: Mapping[str, str | int | float]) -> str:
+          attrs: Mapping[str, str | int | float], margin: int | None = None) -> str:
     """Write `pieces` (`signals.pieces`') to `path`, making its folder, and answer the file's digest.
 
     `session_s` gives session seconds for samples of the recording, for the kept ones and for the gaps' two ends.
     `electrodes` are the columns'. `attrs` go into the file as they are and must have `rate_hz`; the scale, `edge_ms`
     and the unit are added to them.
 
-    A fault of the machine is raised as an OSError, whichever way HDF5 tells of it, and leaves nothing behind."""
+    A fault of the machine is raised as an OSError and leaves nothing behind. HDF5 tells of one in several ways, and on
+    a disk that fills it ends its process. So nothing is begun without room for all of it, uncompressed, and `margin`
+    bytes (`archive/room.py::require_room`), and the HDF5 file is written in a process of its own."""
     path.parent.mkdir(parents=True, exist_ok=True)
     spool, partial = (path.with_name(f".{path.name}.{part}") for part in ("spool", "partial"))
     shape = (len(kept.sample), len(electrodes))
+    n_values = shape[0] * shape[1]
+    file_bytes = 2 * n_values + 16 * (shape[0] + len(kept.gaps))
     try:
+        require_room(path.parent, 4 * n_values + file_bytes, margin)
         # The scale is the whole signal's, so its largest value has to be known before the first is stored.
         scale = step_uv(_spooled(spool, pieces, shape))
         about = {**attrs, "layout": _LAYOUT, "unit": "uV", "scale_uv": scale, "edge_ms": kept.edge_ms}
         beside = {"time_s": np.asarray(session_s(kept.sample), dtype=np.float64), "sample": kept.sample,
                   "gaps_s": np.asarray(session_s(kept.gaps), dtype=np.float64), "electrode": np.asarray(electrodes)}
+        require_room(path.parent, file_bytes, margin)
         try:
-            _stored(partial, spool, shape, scale, beside, about)
+            apart(stored, partial, spool, shape, scale, beside, about)
             _fsync(partial)
             _compared(partial, spool, shape, scale, beside)
         except RuntimeError as error:
@@ -81,38 +86,11 @@ def _spooled(spool: Path, pieces: Iterable[tuple[slice, np.ndarray]], shape: tup
     return peak
 
 
-def _parts(spool: Path, shape: tuple[int, int], length: int, scale: float):
-    """The spooled values as they are stored, `length` samples at a time."""
-    for start in range(0, shape[0], length):
-        stop = min(start + length, shape[0])
-        uv = np.fromfile(spool, dtype=np.float32, count=(stop - start) * shape[1], offset=4 * start * shape[1])
-        yield slice(start, stop), np.rint(uv.reshape(-1, shape[1]) / scale).astype(np.int16)
-
-
-def _chunk(shape: tuple[int, int], rate_hz: float) -> tuple[int, int]:
-    """A second of 32 channels, or what there is."""
-    return max(1, min(round(rate_hz), shape[0])), max(1, min(_CHUNK_CHANNELS, shape[1]))
-
-
-def _stored(path: Path, spool: Path, shape: tuple[int, int], scale: float, beside: Mapping[str, np.ndarray],
-            about: Mapping[str, str | int | float]) -> None:
-    chunk = _chunk(shape, about["rate_hz"])
-    with h5py.File(path, "w") as file:
-        file.attrs.update(about)
-        # Empty where a gap took everything, which no chunk can be.
-        packed = {"chunks": chunk, "shuffle": True, "compression": "gzip", "compression_opts": 4} if all(shape) else {}
-        data = file.create_dataset("signal", shape, dtype=np.int16, **packed)
-        for part, stored in _parts(spool, shape, _CHUNKS_AT_ONCE * chunk[0], scale):
-            data[part] = stored
-        for name, values in beside.items():
-            file.create_dataset(name, data=values)
-
-
 def _compared(path: Path, spool: Path, shape: tuple[int, int], scale: float, beside: Mapping[str, np.ndarray]) -> None:
     with h5py.File(path, "r") as file:
         same = all(np.array_equal(file[name][...], values) for name, values in beside.items()) and all(
-            np.array_equal(file["signal"][part], stored)
-            for part, stored in _parts(spool, shape, _CHUNKS_AT_ONCE * _chunk(shape, file.attrs["rate_hz"])[0], scale))
+            np.array_equal(file["signal"][part], values)
+            for part, values in parts(spool, shape, CHUNKS_AT_ONCE * chunk_of(shape, file.attrs["rate_hz"])[0], scale))
     if not same:
         raise OSError(f"{path.name} does not hold what was written to it")
 

@@ -10,7 +10,7 @@ from spikeinterface.core import NumpyRecording
 
 from tests.ephys.recorded_run import write_run
 from wl_xsavefile.ephys import gaps
-from wl_xsavefile.ephys.gaps import bridged, filled, shortest
+from wl_xsavefile.ephys.gaps import bridged, filled, held, shortest
 from wl_xsavefile.ephys.reader import open_probe
 from wl_xsavefile.synth.recipe import CI_RECIPE, SessionRecipe, SyncWaveSpec
 from wl_xsavefile.synth.session import generate_session
@@ -211,3 +211,22 @@ def test_a_stretch_may_reach_the_files_ends(tmp_path):
 def test_a_stretch_that_cannot_be_is_refused(fill):
     with pytest.raises(ValidationError, match="probe_fills"):
         _recipe(probe_fills=(fill,))
+
+
+# -- the two ends of a file --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("start", "stop"), [
+    (0, 5), (0, 40), (35, 45), (40, 90), (100, 135), (138, 160), (155, 180), (0, 180)])
+def test_beyond_a_files_ends_stand_its_first_and_its_last_value(tmp_path, start, stop):
+    raw = _opened(tmp_path, _bits(100))
+    before, made = raw.get_traces(), held(raw, 40)
+    whole = np.concatenate([np.repeat(before[:1], 40, axis=0), before, np.repeat(before[-1:], 40, axis=0)])
+    assert made.get_num_samples() == 180
+    np.testing.assert_array_equal(made.get_traces(start_frame=start, end_frame=stop), whole[start:stop])
+    np.testing.assert_array_equal(
+        made.get_traces(start_frame=start, end_frame=stop, channel_ids=made.channel_ids[[7, 3]]),
+        whole[start:stop, [7, 3]])
+    for name in ("channel", "electrode", "inter_sample_shift"):
+        assert np.array_equal(made.get_property(name), raw.get_property(name))
+    assert np.array_equal(made.get_channel_locations(), raw.get_channel_locations())

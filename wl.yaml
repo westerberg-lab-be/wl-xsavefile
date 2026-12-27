@@ -506,7 +506,11 @@ learnings:
       merge that adds database tests; and a test's temporary folder lying
       inside the checkout, so that a copy of the checkout into it copied
       itself until the disk was full; and hdmf storing a column of whole
-      numbers as integers where the layout has floats.
+      numbers as integers where the layout has floats; and
+      HDF5 killing the process on a full
+      disk, so free space is checked first and the file is written in a
+      process of its own (archive/room.py), while a test that replaces the
+      library with a function that raises proves nothing about the library.
 
 tools:
   - name: kiosk-lane-whole-lines

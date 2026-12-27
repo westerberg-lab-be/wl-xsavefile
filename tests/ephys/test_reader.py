@@ -234,6 +234,23 @@ def test_a_header_that_does_not_hold_is_unreadable_and_says_why(tmp_path, edits,
         open_probe(write_run(tmp_path, BITS, **edits), "imec0", "ap")
 
 
+@pytest.mark.parametrize(("ap_hz", "lf_hz", "fits"), [
+    (30_000.6123, 2500.051025, True), (30_000.6123, 2500.0533, True), (30_000.6123, 2500.054, False),
+    (30_000.6123, 2500.048, False), (30_000, 2500.6123, False)])
+def test_an_lf_rate_that_is_not_a_twelfth_of_the_ap_rate_is_unreadable(tmp_path, ap_hz, lf_hz, fits):
+    """Both bands are one converter's. By another rate each sample of the LFP would drift from the AP band's, and no clock
+    shows it: the probe's wave is in the AP file. A millionth is let pass, 30 ms in 8 hours, for how it is printed."""
+    nidq = write_run(tmp_path, BITS, rate_hz=ap_hz)
+    write_band(tmp_path, "run_g0_t0.imec0", BITS, band="lf", rate_hz=lf_hz)
+    assert open_probe(nidq, "imec0", "ap").get_sampling_frequency() == ap_hz
+    if fits:
+        assert open_probe(nidq, "imec0", "lf").get_sampling_frequency() == lf_hz
+        return
+    with pytest.raises(Unreadable, match="lf.meta") as caught:
+        open_probe(nidq, "imec0", "lf")
+    assert str(lf_hz) in str(caught.value) and str(ap_hz) in str(caught.value)
+
+
 def test_files_that_are_gone(tmp_path):
     """As `fit_probe_clock`: a .bin gone from beside its .meta is that probe's fault, a .meta gone is the folder's."""
     nidq = write_run(tmp_path, BITS)
