@@ -564,3 +564,14 @@ so said that a full disk was an OSError.
   write inside it (`tests/ephys/test_signal_file.py`).
 - `multiprocessing` with "spawn" runs the caller's own script again in the child where that has no `__main__` guard.
   `subprocess` with `-c` does not.
+
+## A list of what was lost is not a list of where there is nothing
+
+A data file listed the samples a probe lost. The values beside them are left out too, so a reader that asked for a few
+milliseconds there got nothing, and no gap that said why. The rows also came from each recording's own extent, and hid that a
+probe with a slow clock ends before the card that times it. The test's made-up signal files left out only what was lost, so they
+agreed with the list.
+
+- **Cost:** none; the first program to read the file met it before the layout was published (2026-12-27).
+- **Rule:** make such a list from the values that are there, and test it as a rule over made-up sessions: whatever is longer than
+  one sampling period and has no value is in it, and no value is.

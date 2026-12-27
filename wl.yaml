@@ -510,7 +510,9 @@ learnings:
       HDF5 killing the process on a full
       disk, so free space is checked first and the file is written in a
       process of its own (archive/room.py), while a test that replaces the
-      library with a function that raises proves nothing about the library.
+      library with a function that raises proves nothing about the library;
+      and a file's list of gaps made from what was lost, which said nothing
+      of the values left out beside it, so make it from the values there.
 
 tools:
   - name: kiosk-lane-whole-lines
