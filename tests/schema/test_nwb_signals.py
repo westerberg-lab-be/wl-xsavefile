@@ -210,6 +210,72 @@ def test_words_that_name_a_person_or_a_folder_do_not_reach_the_file(sessions):
         ephys.Signal.update1({**row, "problem": said})
 
 
+# -- the built file ---------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def files(sessions, tmp_path_factory):
+    from wl_xsavefile.nwb.build import build
+
+    return {name: build(activation, tmp_path_factory.mktemp(f"signals-{name}")) for name, (activation, _s) in sessions.items()}
+
+
+@pytest.mark.parametrize("name", ["two", "restart", "banks"])
+def test_each_file_is_good_and_as_its_layout_declares_it(files, name):
+    from wl_xsavefile.nwb.read_layouts.declared import findings, load
+
+    built = files[name]
+    assert built.status == "written", (built.reason, built.findings)
+    assert findings(built.path, load(8)) == []
+
+
+def test_what_was_planted_on_one_site_is_read_from_that_site_and_no_other(files, sessions):
+    """From the raw files to the reader: at its moment in session time, in microvolts, on its electrode, of its probe."""
+    from wl_xsavefile.nwb.read import read_session, read_signal
+
+    path, (_activation, serials) = files["two"].path, sessions["two"]
+    session = read_session(path)
+    assert session.signals_state == "listed" and len(session.signals) == 4
+    for serial, plan in zip(serials, (FIRST, SECOND), strict=True):
+        group = f"insertion-{2 - serials.index(serial)}"
+        (site,) = on([plan.events_on])
+        for kind in ("lfp", "mua"):
+            for at in plan.events:
+                got = read_signal(path, group, kind, start_s=at - 0.1, stop_s=at + 0.1)
+                size = np.abs(got.values - np.median(got.values, axis=0))
+                row, column = np.unravel_index(size.argmax(), size.shape)
+                assert got.electrodes["electrode"][column] == site, (group, kind, at)
+                assert got.times[row] == pytest.approx(at, abs=2.5e-3)
+                others = np.delete(size.max(axis=0), column)
+                assert size[row, column] > (3000 if kind == "lfp" else 200) and others.max() < size[row, column] / 3
+
+
+def test_the_file_and_its_description_say_what_each_probe_has(files, sessions):
+    from wl_xsavefile.nwb.read import SignalAbsent, read_session, read_signal
+
+    said = files["banks"].description
+    assert said["data_types"]["ephys"] == {"lfp": {"insertion-1": "sites_differ", "insertion-2": "failed"},
+                                           "mua": {"insertion-1": "sites_differ", "insertion-2": "present"}}
+    assert any(note.startswith("insertion-2 has no LFP in this file: ") and "the LF file is gone" in note
+               for note in said["notes"])
+    states = {key: info.state for key, info in read_session(files["banks"].path).signals.items()}
+    assert states == {(group, kind): state for kind, groups in said["data_types"]["ephys"].items()
+                      for group, state in groups.items()}
+    with pytest.raises(SignalAbsent, match="the LF file is gone"):
+        read_signal(files["banks"].path, "insertion-2", "lfp")
+    lost = f"probe-{sessions['restart'][1][1]}"
+    assert files["restart"].description["data_types"]["ephys"]["lfp"] == {"insertion-1": "present", lost: "not_placed"}
+
+
+def test_the_same_activation_built_again_has_the_same_checksums(files, sessions, tmp_path):
+    from wl_xsavefile.nwb.build import build
+
+    again = build(sessions["two"][0], tmp_path)
+    assert again.description["checksums"] == files["two"].description["checksums"]
+    paths = {row["dataset_path"] for row in again.description["checksums"]["datasets"]}
+    assert {"/processing/ecephys/LFP/insertion-1/data", "/processing/ecephys/MUA_insertion-2/timestamps"} <= paths
+
+
 # -- waiting ----------------------------------------------------------------------------------------------------------
 
 

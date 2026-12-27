@@ -5,6 +5,7 @@ layout's branch is frozen."""
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 
@@ -30,10 +31,13 @@ def _expected(case: str) -> dict:
 
 @pytest.mark.parametrize("case", CASES)
 def test_each_frozen_file_reads_as_expected(case):
-    from wl_xsavefile.nwb.read import layout_of, read_session
-    from wl_xsavefile.nwb.read_layouts.expected import compare, summary
+    from wl_xsavefile.nwb.read import layout_of, read_session, read_signal
+    from wl_xsavefile.nwb.read_layouts.expected import compare, samples, summary
 
-    got, expected = summary(read_session(_nwb(case))), _expected(case)
+    session = read_session(_nwb(case))
+    got, expected = summary(session), _expected(case)
+    # Layout 8 on: the LFP's and the MUA's own samples.
+    assert samples(session, functools.partial(read_signal, _nwb(case))) == expected.pop("samples", {})
     everything = {"identity", *got["rows"], *expected["rows"]}
 
     assert layout_of(_nwb(case)) == _layout(case)
@@ -90,6 +94,7 @@ def test_every_frozen_file_is_committed():
 
 
 def test_the_set_is_small():
+    """25 MiB until layout 8, whose two smallest files did not fit under it."""
     total = sum(path.stat().st_size for path in SETS.rglob("*") if path.is_file())
 
-    assert 0 < total < 25 * 1024 * 1024
+    assert 0 < total < 26 * 1024 * 1024

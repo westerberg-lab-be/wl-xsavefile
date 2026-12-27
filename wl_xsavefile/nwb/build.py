@@ -17,6 +17,7 @@ from wl_xsavefile.nwb.intervals import add_blocks, add_conditions, add_runs, add
 from wl_xsavefile.nwb.probes import add_probes
 from wl_xsavefile.nwb.rig_record import add_rig_record, add_rig_tables
 from wl_xsavefile.nwb.session import new_file
+from wl_xsavefile.nwb.signals import add_signals
 from wl_xsavefile.nwb.timebase import add_timebase
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
 from wl_xsavefile.nwb.write import write_atomically
@@ -73,7 +74,8 @@ def build(activation_key: dict, nwb_root: Path) -> BuildResult:
     add_task_events(nwb, data.events)
     add_file_identity(nwb, identity_row(data))
     add_timebase(nwb, **data.timebase)
-    add_probes(nwb, data.probes)
+    add_probes(nwb, data.probes, data.signals)
+    add_signals(nwb, data.probes, data.signals)
     if data.rig_record is not None:
         add_rig_record(nwb, data.rig_record)
     add_rig_tables(nwb, data.rig_tables)

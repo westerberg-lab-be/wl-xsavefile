@@ -18,7 +18,17 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+from hdmf.backends.hdf5 import H5DataIO
+from hdmf.data_utils import GenericDataChunkIterator
+from pynwb import NWBFile
+from pynwb.core import DynamicTable
+from pynwb.ecephys import LFP, ElectricalSeries
+
 from wl_xsavefile.ephys.signals import BAND_ORDER, LOWPASS_ORDER
+from wl_xsavefile.nwb.columns import column
+from wl_xsavefile.nwb.layout import IDENTITY_MODULE
+from wl_xsavefile.nwb.probes import group_name
 from wl_xsavefile.nwb.trim import BlockSet
 
 KINDS = ("lfp", "mua")
@@ -216,3 +226,179 @@ _HOME = re.compile(r"[\\/](?:Users|home)[\\/][^\\/\s]+")
 def safe_words(words: str) -> str:
     """`words` without any folder of the machine that made them. Data files are shared."""
     return _FOLDERS.sub("", _HOME.sub("", words))
+
+
+# -- into the file ----------------------------------------------------------------------------------------------------
+
+#: How a signal's session times were worked out, by what its file on scratch calls it.
+CLOCKS = {
+    "wave": ("sync_wave", "by the 1 Hz wave that the probe and the NI card both recorded"),
+    "header": ("file_header", "by the two files' common start and the rates in their headers, for want of that wave: it "
+                              "may be a third of a second out after eight hours"),
+    "rhs": ("same_as_system", "the Intan's own samples are the system's clock"),
+}
+_NAMES = {"lfp": "LFP", "mua": "MUA"}
+_MADE = {
+    "lfp": "The probe's local field potential.",
+    "mua": ("The probe's multi-unit activity: the envelope of the spike band, which is the size of the signal in that "
+            "band. It is never a count of spikes."),
+}
+_ONSETS = ("The filters run forward and backward, so they delay nothing, and they spread a sudden change backward as well "
+           "as forward: an onset finer than early_ms needs the spikes or the raw data.")
+_EDGES = ("Within edge_ms of where a recording starts or ends, a value is not to be trusted. Beside samples that were "
+          "lost, values that near are left out.")
+
+_SIGNAL_COLUMNS = (
+    ("group", "The probe's electrode group."),
+    ("signal", "lfp or mua."),
+    ("state", "Whether the file has it: " + "; ".join(f"{state}: {means}" for state, means in STATES.items()) + "."),
+    ("reason", "Why there is none, in words; or, with state present, why a SpikeGLX file gave none, a gap whose why is "
+               "failed. Empty else."),
+    ("series", "The path of its ElectricalSeries, or empty."),
+    ("sampling_rate_hz", "Samples a second by the probe's own clock; NaN for none. Each sample's time is in the series' "
+                         "timestamps, and they jump at a gap."),
+    ("edge_ms", _EDGES + " NaN for none."),
+    ("early_ms", "How long before a sudden step a tenth of its height is reached, in ms. " + _ONSETS + " NaN for none."),
+    ("filters", "What was done to the recording, in order, as a JSON list: each step's kind; and of a filter its design, "
+                "the order of one pass, corners_hz, and both_ways (run forward and backward, so without delay). "
+                "downsample keeps one sample in n, to sampling_rate_hz, and is no filter. Empty for none."),
+    ("reference", "common_median: the median over the probe's usable channels was taken from each. none: nothing was. "
+                  "Empty for no signal."),
+    ("clock", "session: the series' timestamps are this file's session time in seconds, the same as the trials' and the "
+              "events'. Empty for no signal."),
+    ("clock_method", "How they were worked out from the probe's own clock: " + "; ".join(
+        f"{name}: {means}" for name, means in CLOCKS.values()) + ". Empty for no signal."),
+    ("clock_reason", "Why not by the wave, in words, with file_header; empty else."),
+)
+_GAP_COLUMNS = (
+    ("group", "The probe's electrode group."),
+    ("signal", "lfp or mua."),
+    ("start_s", "Where the stretch that is missing starts, in session seconds."),
+    ("stop_s", "Where it stops. Beside samples that were lost, those within the signal's edge_ms of either end are left "
+               "out too."),
+    ("why", "Why it has none: " + "; ".join(f"{why}: {means}" for why, means in GAPS.items()) + "."),
+)
+#: Bytes of a series read, scaled and compressed at a time.
+_BUFFER_BYTES = 32 * 1024 * 1024
+_CHUNK_CHANNELS = 32
+#: Timestamps in one chunk: 128 KB, of which a search for a time reads one after another.
+_CHUNK_TIMES = 16 * 1024
+
+
+class _Joined(GenericDataChunkIterator):
+    """A part's pieces end to end, read from their files as they are written: its times, or its stored numbers."""
+
+    def __init__(self, part: SignalPart, times: bool, chunk_shape: tuple[int, ...]):
+        self._part, self._times = part, times
+        self._starts = np.cumsum([0, *(piece.part.stop - piece.part.start for piece in part.pieces)])
+        row_bytes = 8 if times else 2 * len(part.electrodes)
+        rows = max(1, _BUFFER_BYTES // (row_bytes * chunk_shape[0])) * chunk_shape[0]
+        super().__init__(buffer_shape=(min(rows, part.n_samples), *self._get_maxshape()[1:]), chunk_shape=chunk_shape)
+
+    def _get_maxshape(self) -> tuple[int, ...]:
+        return (self._part.n_samples,) if self._times else (self._part.n_samples, len(self._part.electrodes))
+
+    def _get_dtype(self) -> np.dtype:
+        return np.dtype(np.float64 if self._times else np.int16)
+
+    def _get_data(self, selection: tuple[slice, ...]) -> np.ndarray:
+        from wl_xsavefile.ephys.signal_file import open_signal
+
+        first, stop = selection[0].start, selection[0].stop
+        out = []
+        for piece, start, end in zip(self._part.pieces, self._starts[:-1].tolist(), self._starts[1:].tolist()):
+            if start >= stop or end <= first:
+                continue
+            wanted = slice(piece.part.start + max(first - start, 0), piece.part.start + min(stop, end) - start)
+            with open_signal(piece.path) as signal:
+                if self._times:
+                    out.append(signal.times(wanted))
+                    continue
+                stored = signal.stored(wanted)[:, piece.columns]
+            if piece.scale_uv != self._part.scale_uv:
+                stored = np.rint(stored * (piece.scale_uv / self._part.scale_uv)).astype(np.int16)
+            out.append(stored[:, selection[1]])
+        return np.concatenate(out)
+
+
+def _series(nwb: NWBFile, part: SignalPart, name: str, rows: Mapping[int, int]) -> ElectricalSeries:
+    """The ElectricalSeries of a part that is present. `rows` is each electrode's row in the file's table."""
+    chunk = (min(round(part.rate_hz), part.n_samples), min(_CHUNK_CHANNELS, len(part.electrodes)))
+    data, times = _Joined(part, False, chunk), _Joined(part, True, (min(_CHUNK_TIMES, part.n_samples),))
+    packed = {"compression": "gzip", "compression_opts": 4, "shuffle": True}
+    return ElectricalSeries(
+        name=name, description=f"{_MADE[part.kind]} {_ONSETS} /processing/{IDENTITY_MODULE}/neural_signals says more of "
+                               "it, and neural_signal_gaps beside that where it has no samples.",
+        data=H5DataIO(data, **packed), timestamps=H5DataIO(times, **packed), conversion=part.scale_uv * 1e-6,
+        electrodes=nwb.create_electrode_table_region([rows[electrode] for electrode in part.electrodes],
+                                                     "The electrode of each column."),
+        filtering=filtering_words(part.filters))
+
+
+def filtering_words(steps: Iterable[Mapping]) -> str:
+    """`filter_steps`' answer in words."""
+    said = {"align_channels": "the channels aligned in time", "interpolate_bad_channels": "bad channels interpolated",
+            "common_median_reference": "the probe's median taken away", "rectify": "rectified",
+            "downsample": "downsampled"}
+    return ", ".join(said.get(step["kind"]) or (
+        f"{step['kind'].replace('_', '-')} {'-'.join(f'{hz:g}' for hz in step['corners_hz'])} Hz (Butterworth, order "
+        f"{step['order']}, forward and backward)") for step in steps)
+
+
+def add_signals(nwb: NWBFile, probes: Iterable[dict], signals: Iterable[SignalPart]) -> None:
+    """Each present signal's series in `processing/ecephys`, and the two tables that say what there is and is not of
+    each probe, which a file of a session without a probe has too, empty. `probes` and `signals` are
+    `gather.Gathered`'s, and `probes.add_probes` has run."""
+    groups = {probe["serial"]: group_name(probe) for probe in probes}
+    signals = list(signals)
+    rows: dict[str, dict[int, int]] = {}
+    if any(part.state == "present" for part in signals):
+        for row, (group, electrode) in enumerate(zip(nwb.electrodes["group_name"].data,
+                                                     nwb.electrodes["electrode"].data, strict=True)):
+            rows.setdefault(group, {})[electrode] = row
+        module = nwb.create_processing_module(
+            name="ecephys", description="Each probe's LFP and MUA, as wl-xsavefile's own filters give them.")
+        if any(part.state == "present" and part.kind == "lfp" for part in signals):
+            module.add(lfp := LFP(name="LFP"))
+    listed, gaps = [], []
+    for part in signals:
+        group, path = groups[part.probe], ""
+        if part.state == "present":
+            name = group if part.kind == "lfp" else f"MUA_{group}"
+            series = _series(nwb, part, name, rows[group])
+            if part.kind == "lfp":
+                lfp.add_electrical_series(series)
+            else:
+                module.add(series)
+            path = f"/processing/ecephys/{'LFP/' if part.kind == 'lfp' else ''}{name}"
+            gaps += [(group, part.kind, float(start_s), float(stop_s), why) for start_s, stop_s, why in part.gaps]
+        there = part.state == "present"
+        listed.append((
+            group, part.kind, part.state, part.reason, path,
+            *(float(value) if there else np.nan for value in (part.rate_hz, part.edge_ms, part.early_ms)),
+            json.dumps(part.filters) if there else "", part.reference, "session" if there else "",
+            CLOCKS[part.clock_method][0] if there else "", part.clock_reason))
+    identity = nwb.processing[IDENTITY_MODULE]
+    for name, description, columns, found in (
+            ("neural_signals", "The LFP and the MUA of each of the file's probes: whether the file has it, how it was "
+                               "made, or why there is none. Without a row, the session recorded no probe.",
+             _SIGNAL_COLUMNS, listed),
+            ("neural_signal_gaps", "Each stretch inside the file's runs in which a signal the file has holds no sample. No "
+                                   "value was made up for it. The time between two of the file's runs is in no table: the "
+                                   "file holds nothing of it.", _GAP_COLUMNS, gaps)):
+        identity.add(DynamicTable(name=name, description=description, columns=[
+            column(title, means, [row[k] for row in found]) for k, (title, means) in enumerate(columns)]))
+
+
+def absences(probes: Iterable[dict], signals: Iterable[SignalPart]) -> list[str]:
+    """The notes of a file's description on the signals it lacks, or lacks a part of. That a probe has no insertion is a
+    note already (`gather._probes`)."""
+    groups = {probe["serial"]: group_name(probe) for probe in probes}
+    notes = []
+    for part in signals:
+        if part.state == "present" and part.reason:
+            notes.append(f"{groups[part.probe]}'s {_NAMES[part.kind]} lacks a part: {part.reason}")
+        elif part.state not in ("present", "not_placed"):
+            notes.append(f"{groups[part.probe]} has no {_NAMES[part.kind]} in this file: "
+                         f"{part.reason or STATES[part.state]}")
+    return notes

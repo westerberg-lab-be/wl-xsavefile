@@ -27,11 +27,12 @@ def built(dj_conn, prefix, tmp_path_factory):
     return build(activation, tmp_path_factory.mktemp("eye-maps-nwb"))
 
 
-def test_the_file_is_layout_6s(built):
+def test_the_file_is_as_its_layout_declares_it(built):
+    from wl_xsavefile.nwb.layout import LAYOUT
     from wl_xsavefile.nwb.read_layouts.declared import findings, load
 
     assert built.status == "written", (built.reason, built.findings)
-    assert findings(built.path, load(6)) == []
+    assert findings(built.path, load(LAYOUT)) == []
 
 
 def test_the_gaze_is_under_each_stretchs_own_map(built):
@@ -60,7 +61,7 @@ def test_the_reader_gives_each_trials_version_and_rerun_mark(built):
     from wl_xsavefile.nwb.read import read_session
 
     session = read_session(built.path)
-    assert session.layout == 7
+    assert session.layout == 8
     assert session.trials["mapping_version"].tolist() == [1] * 18 + [2] * 3
     assert session.trials["interlude"].tolist() == [""] * 9 + ["eye_calibration"] * 9 + [""] * 3
     # The dots are no trial of the task's: in no condition's count.

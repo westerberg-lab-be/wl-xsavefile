@@ -88,6 +88,28 @@ def test_the_writer_still_means_what_it_meant(rebuilt, case):
     assert findings(result.path, load(LAYOUT)) == []
 
 
+@pytest.mark.parametrize("case", [case for case in CASES if "signals" in case])
+def test_the_signals_are_what_was_frozen(rebuilt, case):
+    """Guard test 4 for the LFP and the MUA: what is said of each, and its samples, to two steps of the numbers they are
+    stored as, since another computer's filters round otherwise."""
+    import numpy as np
+
+    from wl_xsavefile.nwb.read import read_session, read_signal
+    from wl_xsavefile.nwb.read_layouts.expected import differences
+
+    (frozen,) = FOLDERS[case].glob("*.nwb")
+    built = rebuilt[case][0].path
+    was, now = read_session(frozen), read_session(built)
+    assert differences(was, now, {"signals", "signal_gaps", "signal_electrodes"}) == []
+    present = [name for name, info in was.signals.items() if info.state == "present"]
+    assert len(present) == (4 if case == "signals" else 2)
+    for group, signal in present:
+        old, new = read_signal(frozen, group, signal), read_signal(built, group, signal)
+        np.testing.assert_allclose(new.times, old.times, rtol=0, atol=1e-6)
+        step = np.ptp(old.values) / 2**15
+        np.testing.assert_allclose(new.values, old.values, rtol=0, atol=2 * step)
+
+
 #: The record's eye tables, as `read_layouts.expected` names them: each detector's events, the both-eyes sources,
 #: the mask, and the detectors' agreement.
 EYE_TABLES = {"detections", "sources", "validity", "agreement"}
@@ -275,6 +297,21 @@ LAYOUT_7_REWORDED = frozenset({"intervals/trials/stepped@description",
                                "processing/rig_record/condition_counts/wrong@description"})
 
 
+#: What layout 8 adds to every file: what there is of each probe's LFP and MUA, and the signals themselves.
+LAYOUT_8_ADDED = ("processing/ecephys", "processing/wl_xsavefile/neural_signals",
+                  "processing/wl_xsavefile/neural_signal_gaps")
+#: What it adds to each electrode.
+LAYOUT_8_COLUMNS = ("lfp_label", "lfp_interpolated", "mua_label", "mua_interpolated")
+ELECTRODES = "general/extracellular_ephys/electrodes"
+
+
+def _of_layout_8(name: str) -> bool:
+    """Whether `name`, an object or an attribute of one, is one that layout 8 added."""
+    where = name.split("@", 1)[0]
+    return any(where == added or where.startswith(f"{added}/") for added in (
+        *LAYOUT_8_ADDED, *(f"{ELECTRODES}/{column}" for column in LAYOUT_8_COLUMNS)))
+
+
 def _is_score(name: str) -> bool:
     """Whether `name` is U'n'Eye's score, which has the limit `differences` gives it."""
     return name.startswith("processing/eye_events/uneye_") and name.endswith("/reliability")
@@ -391,7 +428,8 @@ def test_an_earlier_file_is_byte_stable_but_for_layout(rebuilt, case):
     """Design spec `2026-12-19-xeyes-reader-design.md` section 9, and the rename of 2026-12-24: a file of an earlier
     layout, built today, changes in nothing but its layout number, what layout 4 renamed in every file, the
     identity's label and the texts that name this package (`_in_layout_4_words`), what layouts 5 to 7 reworded
-    (`LAYOUT_5_REWORDED`, `LAYOUT_6_REWORDED`, `LAYOUT_7_REWORDED`), and what layout 5 names by kind (`_naming_no_one`). Every dataset and every attribute of
+    (`LAYOUT_5_REWORDED`, `LAYOUT_6_REWORDED`, `LAYOUT_7_REWORDED`), what layout 5 names by kind (`_naming_no_one`), and what layout 8
+    adds (`_of_layout_8`). Every dataset and every attribute of
     the rebuild is the frozen file's, floats to a tolerance (Linux rounds a fit otherwise in its last digits),
     and only the identity's layout has moved. A layout 1 file gains only what layout 2 added to every file: the
     identity's two kiosk columns ('' for a rig's session), their attributes, and their two names at the end of
@@ -411,7 +449,8 @@ def test_an_earlier_file_is_byte_stable_but_for_layout(rebuilt, case):
     from_layout_1 = FOLDERS[case].parent.name == "v1"
 
     assert set(old) - set(new) == set()
-    gained = set(new) - set(old)
+    assert not any(_of_layout_8(name) for name in old) and f"{LAYOUT_8_ADDED[1]}/state" in new
+    gained = {name for name in set(new) - set(old) if not _of_layout_8(name)}
     if from_layout_1:
         assert {f"{identity}/{column}" for column in kiosk} <= gained
         assert all(name.split("@", 1)[0] in {f"{identity}/{column}" for column in kiosk} for name in gained), gained
@@ -448,6 +487,11 @@ def test_an_earlier_file_is_byte_stable_but_for_layout(rebuilt, case):
     for name in LAYOUT_7_REWORDED & set(new):
         assert new[name] == said[name], name
     skip |= LAYOUT_7_REWORDED
+    if f"{ELECTRODES}@colnames" in old:
+        columns = new[f"{ELECTRODES}@colnames"].tolist()
+        assert [name for name in columns if name not in LAYOUT_8_COLUMNS] == old[f"{ELECTRODES}@colnames"].tolist()
+        assert set(LAYOUT_8_COLUMNS) < set(columns)
+        skip.add(f"{ELECTRODES}@colnames")
     if case in BMD_SAMPLED_APART:
         old, new = _datasets_but_bmd(old), _datasets_but_bmd(new)
     assert _moved(old, new, skip=frozenset(skip)) == []
