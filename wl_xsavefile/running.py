@@ -98,7 +98,8 @@ class Sign:
         self._changed.set()
         self._thread.join(_BEAT_S)
         if self._thread.is_alive():
-            return  # The database does not answer, and the connection is still that thread's.
+            # The connection is still that thread's.
+            raise TimeoutError("the database does not answer")
         now, whole_pass = _now(), ", finished_at = %s, unfinished_since = NULL" if whole else ""
         self._write(f"alive_at = %s, doing = NULL, about = '', doing_since = NULL{whole_pass}",
                     now, *((now,) if whole else ()))
@@ -110,7 +111,7 @@ def running(parts: Sequence[str], prefix: str, prepare) -> Iterator[Sign]:
 
     `prepare()` makes the tables and whatever else a pass needs before its first step. Two processes that begin together
     take their turn at it. The pass counts as whole when the block ends without a fault."""
-    connection = _own_connection()
+    connection, answers = _own_connection(), True
     try:
         for part in sorted(parts, key=PARTS.index):
             if not _take(connection, lock_name(prefix, part), 0):
@@ -131,9 +132,10 @@ def running(parts: Sequence[str], prefix: str, prepare) -> Iterator[Sign]:
             try:
                 sign._end(whole)
             except Exception as error:  # noqa: BLE001 -- nor does it fail for that once its work is done
+                answers = not isinstance(error, TimeoutError)
                 _log.warning("the daemon's last sign could not be written: %s", error)
     finally:
-        connection.close()
+        _let_go(connection) if answers else connection.close()
 
 
 @contextlib.contextmanager
@@ -145,7 +147,7 @@ def without(part: str, prefix: str) -> Iterator[None]:
             raise AlreadyRunning(f"wlxsf daemon is at the {part} now")
         yield
     finally:
-        connection.close()
+        _let_go(connection)
 
 
 def lock_name(prefix: str, part: str) -> str:
@@ -158,6 +160,17 @@ def _take(connection: dj.Connection, name: str, wait_s: int) -> bool:
     if connection.query("SELECT IS_USED_LOCK(%s) = CONNECTION_ID()", args=(name,)).fetchone()[0] == 1:
         return True
     return connection.query("SELECT GET_LOCK(%s, %s)", args=(name, wait_s)).fetchone()[0] == 1
+
+
+def _let_go(connection: dj.Connection) -> None:
+    """Free the locks and end the connection. The server would free them for its end alone, but a moment later, and a
+    pass that began just then would be refused."""
+    try:
+        connection.query("SELECT RELEASE_ALL_LOCKS()")
+    except Exception as error:  # noqa: BLE001 -- the end of the connection frees them all the same
+        _log.warning("the daemon's locks go with its connection: %s", error)
+    finally:
+        connection.close()
 
 
 def _own_connection() -> dj.Connection:

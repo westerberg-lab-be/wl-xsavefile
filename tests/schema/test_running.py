@@ -196,6 +196,28 @@ def test_two_that_begin_together_make_the_tables_one_after_the_other(activated, 
     assert order == ["rest in", "rest out", "signals"]
 
 
+def test_the_end_of_a_pass_waits_for_a_database_that_does_not_answer_no_longer_than_a_beat(activated, monkeypatch):
+    """The connection is then that of the thread that still waits, and is closed and not asked."""
+    import threading
+
+    monkeypatch.setattr(running, "_BEAT_S", 0.2)
+    stuck, asked, over = threading.Event(), [], threading.Event()
+
+    def beat(_sign):
+        stuck.set()
+        over.wait(30)
+
+    monkeypatch.setattr(running.Sign, "_beat", beat)
+    monkeypatch.setattr(running, "_let_go", asked.append)
+    try:
+        with _runs(activated, "signals"):
+            assert stuck.wait(10)
+    finally:
+        over.set()
+    assert asked == []
+    _until(lambda: _free(activated, "signals"))
+
+
 def test_a_pass_whose_tables_cannot_be_made_holds_nothing(activated):
     def fails():
         raise ValueError("no")
