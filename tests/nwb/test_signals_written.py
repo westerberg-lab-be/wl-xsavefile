@@ -6,6 +6,8 @@ import dataclasses
 import datetime
 import errno
 import json
+import os
+import signal
 
 import h5py
 import numpy as np
@@ -13,8 +15,10 @@ import pytest
 
 from tests.nwb.signal_files import found, planted_uv
 from tests.peak_memory import peak_of
+from wl_xsavefile.nwb.assemble import write_file
 from wl_xsavefile.nwb.signals import Found, SignalPart, join
 from wl_xsavefile.nwb.trim import BlockSet
+from wl_xsavefile.nwb.write import partial_of
 
 BLOCKS = BlockSet(((2.0, 5.0), (9.0, 15.0)))
 #: Two probes with sites in common, whose columns are in no order. The second to be recorded is the first insertion.
@@ -327,6 +331,27 @@ def test_a_file_that_the_disk_has_no_room_for_is_not_begun(signals, tmp_path):
     assert raised.value.errno == errno.ENOSPC and list((tmp_path / "nwb").iterdir()) == []
 
 
+class _KilledHalfway:
+    """In the process that writes: what it had written is there, and it is gone."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __reduce__(self):
+        return _killed_halfway, (self.path,)
+
+
+def _killed_halfway(path):
+    partial_of(path).write_bytes(b"half")
+    os.kill(os.getpid(), signal.SIGSEGV)
+
+
+def test_a_process_that_ends_while_it_writes_leaves_no_half_of_a_file(tmp_path):
+    with pytest.raises(OSError, match="SIGSEGV"):
+        write_file(_KilledHalfway(tmp_path / "a.nwb"), tmp_path / "a.nwb")
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_the_room_a_file_needs_is_all_it_holds_uncompressed(path, signals, monkeypatch, tmp_path):
     from wl_xsavefile.nwb import write as writing
 
@@ -347,6 +372,7 @@ import json, pathlib, sys
 from tests.nwb.test_signals_written import _probe, write
 from wl_xsavefile.nwb.signals import Found, join
 from wl_xsavefile.nwb.trim import BlockSet
+from wl_xsavefile.nwb.write import partial_of
 on = list(range(384))
 labels = {e: ("good", False) for e in on}
 found = [Found("a", 0.0, 1e9, path=pathlib.Path(args[0]), labels=labels)]
