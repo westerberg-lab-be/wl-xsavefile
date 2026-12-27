@@ -141,7 +141,7 @@ def test_a_segment_whose_sites_were_never_known_is_a_gap_that_says_so(sessions, 
 
     activation, serials = sessions["restart"]
     before = _parts(activation)[serials[0], "lfp"]
-    second = before.pieces[-1].path.name.split(".imec")[0]
+    second = before.pieces[-1].path.parent.name
     monkeypatch.setattr(ephys, "SegmentConfig", ephys.SegmentConfig & f"segment_id != '{second}'")
     part = _parts(activation)[serials[0], "lfp"]
     assert part.state == "present" and len({piece.path for piece in part.pieces}) == 1
