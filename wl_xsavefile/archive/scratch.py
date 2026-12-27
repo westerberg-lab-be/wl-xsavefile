@@ -111,6 +111,13 @@ def currently_freed(*, prefix: str = DEFAULT_PREFIX) -> list[dict]:
     from wl_xsavefile.schema import archive
 
     archive.activate(prefix=prefix)
+    return freed_sessions()
+
+
+def freed_sessions() -> list[dict]:
+    """`currently_freed`'s answer, for a caller that has activated the schema."""
+    from wl_xsavefile.schema import archive
+
     last_freed: dict[tuple, datetime.datetime] = {}
     for row in archive.ScratchReclamation.to_dicts():
         session = (row["subject"], row["session_datetime"])

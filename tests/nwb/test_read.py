@@ -84,6 +84,9 @@ def _session_table(session, path: str):
         return session.conditions
     if path.startswith("/processing/behavior/eye_validity_"):
         return session.validity[path.rsplit("_", 1)[1]]
+    if path in ("/processing/wl_xsavefile/neural_signals", "/processing/wl_xsavefile/neural_signal_gaps",
+                "/general/extracellular_ephys/electrodes"):
+        return ...  # read into `signals`: `tests/nwb/test_read_signals.py`
     name = path.rsplit("/", 1)[1]
     if name == "detector_agreement":
         return session.agreement
@@ -166,7 +169,9 @@ def test_read_session_returns_every_covered_table(files):
             assert _rows(table) == n_rows, (case, where)
             seen.add(key)
     # Every covered table but the identity record is in some built file.
-    assert seen == set(_covered_tables()) - {"/processing/wl_xsavefile/file_identity"}
+    assert seen == set(_covered_tables()) - {
+        "/processing/wl_xsavefile/file_identity", "/processing/wl_xsavefile/neural_signals",
+        "/processing/wl_xsavefile/neural_signal_gaps", "/general/extracellular_ephys/electrodes"}
 
 
 def test_the_tables_hold_what_the_file_holds(files):
@@ -490,7 +495,11 @@ def test_a_branch_reads_what_its_declaration_covers(layout):
     assert "|".join(v1.DETECTORS) == placeholders["detector"]
     assert "|".join(v1.TRACES) == placeholders["trace"]
     assert "|".join(v1.EYES) == placeholders["eye"]
-    assert sum(1 for spec in objects.values() if spec.get("covered")) == len(covered) + 3
+    signals = getattr(branch, "SERIES", {})
+    for where in signals.values():  # layout 8 on: the LFP's and the MUA's
+        assert objects[where]["covered"]
+        assert (objects[where]["dtype"], objects[where]["unit"]) == (branch.DTYPE, branch.UNIT)
+    assert sum(1 for spec in objects.values() if spec.get("covered")) == len(covered) + 3 + len(signals)
 
 
 def test_the_identity_record_s_demo_is_parsed(files, tmp_path):

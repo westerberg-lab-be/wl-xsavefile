@@ -532,6 +532,24 @@ the other 42 failed jobs where a report shows 20.
 - **Rule:** before a merge that adds database tests, the suite runs once in one process: a draft pull request does it. A
   test looks at its own rows, or holds whatever other files have left.
 
+## A copy of the checkout into a test's folder can copy itself
+
+On the lab's workstation a run's temporary folder is inside the checkout (`env/tmp`). A test that copied the checkout into its own
+folder, to try faults on the copy, copied that copy too, and so on, in six workers.
+
+- **Cost:** the workstation's disk full for about twenty minutes, 3 TB, until the folder was deleted (2026-12-27).
+- **Rule:** a copy to try faults on is made with `git archive` or `git clone`, outside every checkout, and never by copying the
+  working folder. A run that writes more than 5 GB looks at the free space first and has an upper limit. A test that writes a
+  large file deletes it when it ends, also when it fails (`tests/nwb/conftest.py`).
+
+## A column of whole numbers is stored as integers
+
+hdmf stores a table's column as the numbers come. A gap that began at 11 s exactly made `start_s` a column of integers, which the
+layout has as floats, and the reader refused the file. Every other fixture had times with decimals.
+
+- **Cost:** none; the reader's first test met it (2026-12-27).
+- **Rule:** a writer makes a column's kind itself (`float(...)`), and a test gives it whole numbers.
+
 ## A write that fails inside HDF5 kills the process
 
 HDF5 2.0.0 with h5py 3.16.0 ends its process with a segmentation fault when a write fails, on macOS and Linux: no
@@ -547,6 +565,17 @@ so said that a full disk was an OSError.
 - `multiprocessing` with "spawn" runs the caller's own script again in the child where that has no `__main__` guard.
   `subprocess` with `-c` does not.
 
+## A list of what was lost is not a list of where there is nothing
+
+A data file listed the samples a probe lost. The values beside them are left out too, so a reader that asked for a few
+milliseconds there got nothing, and no gap that said why. The rows also came from each recording's own extent, and hid that a
+probe with a slow clock ends before the card that times it. The test's made-up signal files left out only what was lost, so they
+agreed with the list.
+
+- **Cost:** none; the first program to read the file met it before the layout was published (2026-12-27).
+- **Rule:** make such a list from the values that are there, and test it as a rule over made-up sessions: whatever is longer than
+  one sampling period and has no value is in it, and no value is.
+
 ## What a filter leaves of a flat channel is another number on each processor
 
 A high-pass takes a constant channel to about 1e-12 uV, not to 0. A rule that divides by the median of all channels then
@@ -556,3 +585,14 @@ ones on GitHub's.
 - **Cost:** one three-hour run on GitHub, 2026-12-27. No probe with a live median was labelled wrongly.
 - **Rule:** set what counts as flat to exactly 0 before it is compared. Test it with planted rounding, one waveform in two
   strengths: independent noise on each channel showed nothing.
+
+## A planted size costs memory in the library that plans its chunks
+
+A test of "the disk has no room for it" planted a signal of 10^15 samples, so that no disk could hold it. hdmf's chunk iterator
+lists its buffers when it is made, at about 43 bytes for each million samples: 1 kB for eight hours of a real signal, and 43 GB
+for that one. The test passed. The kernel then ended the process during the next test, whose planted SIGSEGV looked like the cause.
+
+- **Cost:** one failed full run, 2026-12-27, on a workstation that others were using.
+- **Rule:** give a test of "does not fit" a small full disk (`shutil.disk_usage` replaced), not a giant signal. When a test's
+  worker is gone, read the kernel's log for the process that was ended (`journalctl -k`, "Killed process") before the name of
+  the test that was running. A test that kills its own process checks first that it is not the one that runs pytest.

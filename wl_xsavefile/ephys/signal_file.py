@@ -119,6 +119,11 @@ class Signal:
     def __len__(self) -> int:
         return self._file["signal"].shape[0]
 
+    @property
+    def time_s(self) -> h5py.Dataset:
+        """Every sample's session seconds, on disk: to be searched and not loaded."""
+        return self._file["time_s"]
+
     def times(self, samples: slice) -> np.ndarray:
         """Session seconds."""
         return self._file["time_s"][samples]
@@ -126,6 +131,10 @@ class Signal:
     def samples(self, samples: slice) -> np.ndarray:
         """Their numbers in the recording the signal was made from."""
         return self._file["sample"][samples]
+
+    def stored(self, samples: slice) -> np.ndarray:
+        """(samples, channels) as they stand in the file: 16-bit numbers, in steps of the attribute `scale_uv`."""
+        return self._file["signal"][samples]
 
     def read(self, channels: slice | Iterable[int], samples: slice) -> np.ndarray:
         """(samples, channels) in microvolts, the channels by column and in the order asked for."""

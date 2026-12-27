@@ -92,7 +92,7 @@ def _session_with(**tables):
 
     empty = {name: None for name in ("runs", "blocks", "trials", "task_events", "conditions", "controls",
                                      "parameter_changes", "stimuli", "stimulus_objects", "agreement")}
-    return types.SimpleNamespace(**{**empty, **tables}, detections={}, sources={}, validity={})
+    return types.SimpleNamespace(**{**empty, **tables}, detections={}, sources={}, validity={}, signals={})
 
 
 def test_differences_hold_floats_to_a_microsecond_and_the_rest_exactly():

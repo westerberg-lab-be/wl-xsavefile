@@ -50,7 +50,7 @@ def _write(path, columns=None, detection=None, series_dtype="float32", series_un
         series = handle.create_group("series")
         series.attrs["neurodata_type"] = "SpatialSeries"
         data = series.create_dataset("data", data=np.zeros((3, 2), dtype=series_dtype))
-        data.attrs["unit"] = series_unit
+        data.attrs["unit"], data.attrs["conversion"] = series_unit, 1.0
         series.create_dataset("timestamps", data=np.arange(3.0))
         if extra:
             extra(handle)
@@ -117,6 +117,27 @@ def test_a_series_is_held_to_its_dtype_and_unit(tmp_path):
 
     assert _findings(path) == ["/series: data is float64, declared float32",
                                "/series: unit is 'pixels', declared 'degrees'"]
+
+
+@pytest.mark.parametrize(("lost", "said"), [
+    ("timestamps", "it has no timestamps"), ("electrodes", "it has no electrodes"),
+    ("conversion", "its data has no conversion")])
+def test_a_series_without_its_times_its_electrodes_or_its_factor_is_named(tmp_path, lost, said):
+    from wl_xsavefile.nwb.read_layouts.declared import findings
+
+    path = tmp_path / "f.nwb"
+    _write(path)
+    declared = {**DECLARATION, "objects": {**DECLARATION["objects"], "/series": {
+        **DECLARATION["objects"]["/series"], "datasets": {"electrodes": {"kind": "int", "means": "each column's row"}}}}}
+    with h5py.File(path, "a") as handle:
+        series = handle["series"]
+        series["electrodes"] = np.arange(2)
+        assert "timestamps" in series and "conversion" in series["data"].attrs
+        if lost == "conversion":
+            del series["data"].attrs[lost]
+        else:
+            del series[lost]
+    assert findings(path, declared) == [f"/series: {said}"]
 
 
 def test_a_required_object_that_is_missing_is_named(tmp_path):

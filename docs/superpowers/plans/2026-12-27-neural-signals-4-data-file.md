@@ -138,6 +138,16 @@ all, as today. The two share the job tables, so no key is made twice.
   report says when either has not run.
 - [ ] Implement, commit `feat(daemon): the long computations run beside the rest`.
 
+### Task 8: Replace a file whose signals were made since
+
+Not built, and not part of this branch's merge. Design section 5: a signal that failed when a file was written, and is made later,
+has the file replaced as a correction is. Today only a replacement (`supersedes_activation_id`) does that.
+
+- [ ] A written file is stale when a signal it lacks (`failed`, or a part of a `partial`) is held as made now. The correction stage
+  builds it again and puts it in the old one's place, by the same history and the same notice in `GET /nwb`.
+- [ ] Failing tests: a signal that failed and is made later; one that still fails, which changes nothing; a freed session, whose
+  file stays; a published file, whose shares are replaced and whose old copy is kept as a correction keeps it.
+
 ### Task 7: Whole branch
 
 - [ ] One hour of two probes on real disk: time and memory of building, checking and publishing the file, in the handoff.

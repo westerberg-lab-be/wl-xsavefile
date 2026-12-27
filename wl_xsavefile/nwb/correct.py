@@ -19,6 +19,7 @@ from pathlib import Path
 
 import h5py
 
+from wl_xsavefile.archive.room import apart, require_room
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
 
 SUBJECT = "/general/subject"
@@ -227,8 +228,10 @@ def correct(key: dict, shares: dict, day: datetime.date) -> str | None:
     before = _stamp(live)
     partial = live.with_name(live.name + ".partial")
     try:
+        # HDF5 patches the copy, and a disk that fills meanwhile ends the process it is in (`archive/room.py`).
+        require_room(partial.parent, live.stat().st_size)
         shutil.copyfile(live, partial)
-        note = patch_subject(partial, current, day)
+        note = apart(patch_subject, partial, current, day)
         changed = mismatches(partial, others)
         if changed:
             raise ChangedData(f"{live}: {len(changed)} written-once dataset(s) changed, first {changed[0]}; "

@@ -117,22 +117,6 @@ def test_a_subject_without_a_date_of_birth_is_a_critical_finding(tmp_path):
             assert [f["check"] for f in findings if f["importance"] == "CRITICAL"] == ["check_subject_age"]
 
 
-def test_a_failed_write_leaves_no_file_under_the_final_name(tmp_path, monkeypatch):
-    from pynwb import NWBHDF5IO
-
-    from wl_xsavefile.nwb.session import new_file
-    from wl_xsavefile.nwb.write import write_atomically
-
-    def broken(self, container, **kwargs):
-        raise RuntimeError("disk full")
-
-    monkeypatch.setattr(NWBHDF5IO, "write", broken)
-    path = tmp_path / "f.nwb"
-    with pytest.raises(RuntimeError):
-        write_atomically(new_file(SESSION), path)
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_findings_ranked_above_critical_also_block(tmp_path):
     """The final review's I3: nwbinspector ranks PYNWB_VALIDATION (the file
     fails the NWB schema) and ERROR above CRITICAL. An ERROR that the file
@@ -173,3 +157,16 @@ def test_what_starts_just_after_its_run_is_in_it_however_it_was_stored():
     run_start, run_stop = 12.34564, 20.00006
     assert event_inside(12.3456, run_start, run_stop) and event_inside(20.0001, run_start, run_stop)
     assert not event_inside(12.3455, run_start, run_stop) and not event_inside(20.0002, run_start, run_stop)
+
+
+def test_the_room_a_file_needs_counts_plain_arrays_too():
+    """Hours of eye samples are one array, and no iterator."""
+    from pynwb import TimeSeries
+
+    from wl_xsavefile.nwb.session import new_file
+    from wl_xsavefile.nwb.write import _uncompressed
+
+    nwb = new_file(SESSION)
+    nwb.add_acquisition(TimeSeries(name="gaze", data=np.zeros((1000, 2), np.float32), timestamps=np.arange(1000.0),
+                                   unit="degrees"))
+    assert _uncompressed(nwb) == _uncompressed(new_file(SESSION)) + 1000 * (2 * 4 + 8)

@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 
 
 _INTAN = "rhs"
+#: What the `problem` of a recording made with stimulation begins with.
+STIMULATED = "the Intan stimulated in this recording"
 
 
 class Stimulated(ValueError):
@@ -50,8 +52,7 @@ def open_segment(run: Path, system: str, stream: str | None, band: Literal["ap",
         return recording
     recording = open_intan(run)
     if stimulated(run):
-        raise Stimulated("the Intan stimulated in this recording, and its artifacts are not removed yet, so nothing "
-                         "is made of it")
+        raise Stimulated(f"{STIMULATED}, and its artifacts are not removed yet, so nothing is made of it")
     return recording
 
 

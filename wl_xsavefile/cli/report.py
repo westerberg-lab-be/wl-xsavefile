@@ -1706,6 +1706,29 @@ def _signal_lines(since: datetime.datetime, prefix: str = DEFAULT_PREFIX) -> lis
     return lines
 
 
+def _damaged_signal_lines(prefix: str = DEFAULT_PREFIX) -> list[str]:
+    """Each LFP and MUA whose file was damaged or lost before a data file was built with it, and what to do
+    (`nwb/build.py::damaged_signals`). Of any age, since the data file is never built until it is done."""
+    from wl_xsavefile.nwb.build import damaged_signals
+    from wl_xsavefile.schema import ephys, ingest, request
+    from wl_xsavefile.schema import nwb as nwb_schema
+
+    ephys.activate(prefix=prefix)
+    request.activate(prefix=prefix)
+    nwb_schema.activate(prefix=prefix)
+    lines = []
+    for row, fault in damaged_signals():
+        session = {name: row[name] for name in ("subject", "session_datetime")}
+        folder = Path((ingest.Ingestion & session).fetch1("session_dir")).name
+        where = {name: row[name] for name in ephys.Signal.primary_key}
+        where["session_datetime"] = str(row["session_datetime"])
+        lines.append(f"- `{folder}` — `{row['subject']}` @ {row['session_datetime']:%Y-%m-%d %H:%M} — insertion "
+                     f"{row['insertion_number']} in {row['segment_id']}, {row['kind'].upper()}: {fault}. **No data file "
+                     f"of this session is built until it is made again.** Remove its row, `ephys.forget_signals({where})`; "
+                     "the next pass makes it from the raw recording, and then the data file")
+    return lines
+
+
 def _eye_waived(since: datetime.datetime) -> list[str]:
     """Each eye waiver given since `since`: what was waived, by whom, when and
     why, as `_landed_without` says of a landing."""
@@ -2236,6 +2259,8 @@ def build_report(
     unmade = _signal_lines(landing.to_naive_utc(at - datetime.timedelta(days=_NI_WINDOW_DAYS)), prefix)
     lines += ["", f"## Signals that were not made ({_NI_WINDOW_DAYS} days) — {len(unmade)}", "",
               *(unmade or ["- none"])]
+    damaged = _damaged_signal_lines(prefix)
+    lines += ["", f"## Signals whose file is damaged or gone — {len(damaged)}", "", *(damaged or ["- none"])]
 
     restarts = _syncbox_restarts(prefix)
     lines += ["", f"## Sync box restarts — {len(restarts)}", ""]

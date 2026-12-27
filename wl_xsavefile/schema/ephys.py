@@ -911,6 +911,37 @@ def signals_waiting(session_key: dict) -> tuple[int, int]:
     return failed, len(owed) - failed
 
 
+#: What `signal_states` calls a probe in a segment by.
+STATE_KEY = ("subject", "session_datetime", "segment_id", "probe_serial")
+#: The worst first: what one recording is called that is of two insertions.
+_STATES = ("waiting", "failed", "stimulated", "present")
+
+
+def worst_state(states: Iterable[str]) -> str:
+    return min(states, key=_STATES.index)
+
+
+def signal_states(keys: list[dict]) -> dict[tuple, dict[str, str]]:
+    """How the LFP and the MUA of every placed probe in every SpikeGLX segment of the sessions `keys` stand, by
+    `STATE_KEY` and kind, in the words of a data file (`nwb/signals.py::STATES`): `present`, `failed` or `stimulated`, of
+    the signal that `held_signal` names, and `waiting` while that is not made. A probe that is not there was not placed."""
+    from wl_xsavefile.ephys.preprocessing import STIMULATED
+
+    spikeglx = {"system": "spikeglx"}
+    made = {}
+    for row in (Signal & _holding() & keys & spikeglx).proj("kind", "problem", "made_at").to_dicts(
+            order_by=("made_at", "signal_idx")):
+        problem = row["problem"]
+        made.setdefault((*(row[name] for name in SegmentConfig.primary_key), row["kind"]),
+                        "present" if not problem else "stimulated" if problem.startswith(STIMULATED) else "failed")
+    states: dict[tuple, dict[str, list[str]]] = {}
+    for row in (SegmentConfig.proj() * ProbeInsertion.proj("probe_serial") & keys & spikeglx).to_dicts():
+        its = states.setdefault(tuple(row[name] for name in STATE_KEY), {kind: [] for kind in _BAND_OF_SIGNAL})
+        for kind, found in its.items():
+            found.append(made.get((*(row[name] for name in SegmentConfig.primary_key), kind), "waiting"))
+    return {where: {kind: worst_state(found) for kind, found in its.items()} for where, its in states.items()}
+
+
 def _session_dir(key: dict) -> Path:
     from wl_xsavefile.schema import ingest
 
