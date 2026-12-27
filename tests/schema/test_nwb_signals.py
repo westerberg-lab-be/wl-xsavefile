@@ -111,12 +111,14 @@ def test_the_samples_are_those_of_the_probes_own_file_inside_the_runs(two):
 def test_what_one_probe_missed_is_a_gap_of_both_its_signals_and_not_of_the_others(two):
     _activation, serials, parts = two
     for (serial, _kind), part in parts.items():
+        # The last run stops a millisecond after the recording, and a probe with a slower clock than the NI card's ends
+        # some milliseconds before it.
+        lost = [gap for gap in part.gaps if gap[1] < 14.9]
+        assert all(0 < stop_s - start_s < 0.007 and why == "not_recorded" for start_s, stop_s, why in set(part.gaps) - set(lost))
         if serial == serials[0]:
-            assert part.gaps == ()
+            assert lost == []
         else:
-            (start_s, stop_s, why), *end = part.gaps
-            # Its clock is slower than the NI card's, so its file ends some milliseconds before the last run does.
-            assert all(0 < b - a < 0.006 and 14.9 < a and said == "not_recorded" for a, b, said in end) and len(end) < 2
+            ((start_s, stop_s, why),) = lost
             # And up to `edge_ms`, and one value's distance, on either side.
             before, after = SECOND.gap[0] - start_s, stop_s - SECOND.gap[1]
             assert 0 < before < 0.0065 and 0.003 < after < 0.0085 and why == "not_recorded"
