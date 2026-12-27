@@ -332,3 +332,27 @@ def test_a_session_freed_during_a_pass_is_not_begun(sessions, prefix, monkeypatc
         (archive.ScratchReclamation & sessions["first"]).delete(prompt=False)
     daemon.run_once(prefix=prefix, only="signals")
     assert [_path(row).is_file() for row in _rows(sessions["first"])] == [True, True]
+
+
+# -- who hears of it -------------------------------------------------------------------------------------------------
+
+
+def test_the_daily_report_says_how_each_part_is_getting_on(sessions, prefix, tmp_path):
+    from wl_xsavefile import daemon
+    from wl_xsavefile.cli.report import build_report
+    from wl_xsavefile.schema.daemon_run import DaemonRun
+
+    def section(now=None) -> list[str]:
+        text = build_report(tmp_path, prefix=prefix, now=now)
+        (found,) = [part for part in text.split("\n## ") if part.startswith("The daemon's two parts")]
+        return [line for line in found.splitlines()[1:] if line]
+
+    daemon.run_once(prefix=prefix, only="rest")
+    (DaemonRun & {"part": "signals"}).delete_quick()
+    rest, signals, both = section()
+    assert rest == "- `rest`: last pass ended 0 min ago" and signals == "- **`signals`: has never run**"
+    assert "both must" in both
+    daemon.run_once(prefix=prefix)
+    assert section() == ["- `rest`: last pass ended 0 min ago", "- `signals`: last pass ended 0 min ago"]
+    later = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=3)
+    assert section(later)[:2] == ["- **`rest`: no sign of life for 3 h**", "- **`signals`: no sign of life for 3 h**"]

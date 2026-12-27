@@ -1342,6 +1342,8 @@ class Readings:
     free_gib: int
     headroom_ok: bool
     disk_error: str | None
+    #: Each part of the daemon: its name, how it is getting on, and whether that is a fault (`running.py`).
+    daemon: tuple[tuple[str, str, bool], ...] = ()
     # No archival-state fields here (Task 9 first added two, `unreclaimed`
     # and `verified_archives`; review moved them back out). `Readings`
     # exists so `build_report` and the responder's `build_health` never
@@ -1373,6 +1375,7 @@ def gather_readings(
     carried (`test_the_report_opens_no_write_transaction`,
     `test_gather_readings_does_not_write`).
     """
+    from wl_xsavefile import running
     from wl_xsavefile.contracts.manifest import SessionManifest
     from wl_xsavefile.contracts.paths import MANIFEST_FILENAME, SessionLayout
     from wl_xsavefile.daemon import count_stale_jobs
@@ -1517,6 +1520,10 @@ def gather_readings(
         free_gib, headroom_ok = 0, False
         disk_error = f"{type(exc).__name__}: {exc}"
 
+    naive = landing.to_naive_utc(at)
+    parts = tuple((part, running.state(part, row, naive), running.fault(part, row, naive) is not None)
+                  for part, row in running.last_runs(prefix).items())
+
     return Readings(
         at=at,
         ingested=recent,
@@ -1527,6 +1534,7 @@ def gather_readings(
         free_gib=free_gib,
         headroom_ok=headroom_ok,
         disk_error=disk_error,
+        daemon=parts,
     )
 
 
@@ -2350,6 +2358,12 @@ def build_report(
 
     n_failed, failed = _failed_lines(prefix)
     lines += ["", f"## Jobs that failed — {n_failed}", "", *(failed or ["- none"])]
+
+    lines += ["", "## The daemon's two parts", ""]
+    lines += [f"- {'**' if faulty else ''}`{part}`: {said}{'**' if faulty else ''}"
+              for part, said, faulty in readings.daemon]
+    if any(faulty for _part, _said, faulty in readings.daemon):
+        lines += ["", "Each part runs by itself, and both must (`docs/ops/daemon.md`)."]
 
     lines += ["", "## Stuck jobs", ""]
     lines += [
