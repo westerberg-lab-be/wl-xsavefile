@@ -74,6 +74,10 @@ def scratch_state(session_dir: Path) -> str:
         )
     else:
         parts.append("no staging directory is left over")
+    from wl_xsavefile.schema.ephys import signals_dir
+
+    if not session_dir.is_dir() and os.path.lexists(signals_dir(session_dir)):
+        parts.append(f"{signals_dir(session_dir)} is left over, the signals made of it -- remove it by hand")
     return "; ".join(parts) + "."
 
 
@@ -178,7 +182,7 @@ def free_session(
     from wl_xsavefile.archive.proof import prove_artifact
     from wl_xsavefile.archive.verify import _expected_digests, hash_reconstruction, stored_sizes
     from wl_xsavefile.contracts.done import blake3_file
-    from wl_xsavefile.schema import archive
+    from wl_xsavefile.schema import archive, ephys
 
     recorded = recorded_session_dir(key, prefix=prefix)
     if Path(session_dir) != Path(recorded):
@@ -269,14 +273,30 @@ def free_session(
             "re-archive with `wlxsf archive` first"
         )
 
-    bytes_freed = sum(p.stat().st_size for p in session_dir.rglob("*") if p.is_file())
-    remove_through_staging(
-        session_dir,
-        lambda: archive.ScratchReclamation.insert1(
+    bytes_freed = scratch_bytes(session_dir)
+
+    def record() -> None:
+        # What the signals were made of is gone, and their files go below. The
+        # daemon makes them again when the session is back.
+        ephys.forget_signals(key)
+        archive.ScratchReclamation.insert1(
             {**key, "reclaimed_at": now_utc(), "bytes_freed": bytes_freed, "freed_by": freed_by}
-        ),
-    )
+        )
+
+    ephys.activate(prefix=prefix)
+    remove_through_staging(session_dir, record)
+    signals = ephys.signals_dir(session_dir)
+    if signals.is_dir():
+        shutil.rmtree(signals)
     return bytes_freed
+
+
+def scratch_bytes(session_dir: Path) -> int:
+    """What freeing the session gives back: its folder, and the signals made of it (`ephys.signals_dir`)."""
+    from wl_xsavefile.schema.ephys import signals_dir
+
+    return sum(p.stat().st_size for folder in (session_dir, signals_dir(session_dir)) for p in folder.rglob("*")
+               if p.is_file())
 
 
 def remove_through_staging(target: Path, record: Callable[[], None]) -> None:

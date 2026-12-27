@@ -865,6 +865,19 @@ def test_an_orphaned_archiving_directory_is_named_in_the_disk_section(scanned):
     assert str(scratch) in section
 
 
+def test_signals_whose_session_is_gone_are_named_in_the_disk_section(scanned):
+    """`ephys.Signal`'s files, beside the session's folder: freeing takes them along, so one without its session was
+    left by a removal that failed, or by a folder moved by hand. No other line would say what fills the disk."""
+    root, prefix = scanned("sigo1")
+    kept, left = root / f".{CI_RECIPE.session_id}.signals", root / ".2027-01-02_09.signals"
+    kept.mkdir()
+    left.mkdir()
+    section = _section(build_report(root, prefix=prefix), "Disk")
+    assert "whose session's folder is gone" in section and str(left) in section and str(kept) not in section
+    left.rmdir()
+    assert "whose session's folder is gone" not in _section(build_report(root, prefix=prefix), "Disk")
+
+
 def test_no_orphaned_archiving_directory_is_silent_in_the_disk_section(scanned):
     """The negative direction, pinned separately rather than assumed: a
     session with no leftover `.archiving` directory must not print the

@@ -356,8 +356,8 @@ def _other_defaults(monkeypatch) -> None:
     from wl_xsavefile.ephys.params import checked
     from wl_xsavefile.schema import ephys
 
-    monkeypatch.setattr(
-        ephys, "checked", lambda paramset_type, params: checked(paramset_type, {"dead": -0.45, **params}))
+    monkeypatch.setattr(ephys, "checked", lambda paramset_type, params: checked(
+        paramset_type, {"dead": -0.45, **params} if paramset_type.startswith("preprocessing") else params))
 
 
 def test_a_change_of_the_defaults_does_not_touch_a_session_looked_at(sessions, prefix, monkeypatch):

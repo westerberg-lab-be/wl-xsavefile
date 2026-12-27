@@ -1,4 +1,4 @@
-"""What a person may write in a preprocessing parameter set (design specs
+"""What may stand in a parameter set of the filters and of the two signals (design specs
 `2026-08-26-phase-2b2-reader-and-chain-design.md` section 8.3 and `2026-12-25-neural-signals-design.md` section 3).
 
 A parameter set is a hashed blob and nothing in its table knows its keys. For most types a misspelt key registers and
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Label = Literal["good", "dead", "noise", "out"]
 
@@ -57,9 +57,58 @@ class PreprocessingLfParams(_Preprocessing):
     psd_hf_threshold: float = Field(default=1.4, gt=0)
 
 
-MODELS: dict[str, type[_Preprocessing]] = {
+#: The most of its rate that a signal's low-pass may be, which the design's two are. Above half the rate everything
+#: comes back at a false frequency, and the filter takes some of the width to close.
+_LOWPASS_SHARE = 0.4
+
+
+class _Signal(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+
+def _fits(name: str, lowpass_hz: float, rate_hz: float) -> None:
+    if lowpass_hz > _LOWPASS_SHARE * rate_hz:
+        raise ValueError(f"{name} is {lowpass_hz:g} Hz, more than {_LOWPASS_SHARE:g} of the {rate_hz:g} Hz it is "
+                         "kept at")
+
+
+class LfpParams(_Signal):
+    """The LFP's ("lfp"): its low-pass, and the rate it is kept at, or the nearest whole part of the file's to it."""
+
+    lfp_lowpass_hz: float = Field(default=200.0, gt=0)
+    lfp_rate_hz: float = Field(default=500.0, gt=0)
+
+    @model_validator(mode="after")
+    def _lfp_fits(self) -> LfpParams:
+        _fits("lfp_lowpass_hz", self.lfp_lowpass_hz, self.lfp_rate_hz)
+        return self
+
+
+class MuaParams(_Signal):
+    """The MUA's ("mua"): the band that is rectified, the low-pass after it, and the rate it is kept at."""
+
+    mua_band_hz: tuple[Annotated[float, Field(gt=0)], float] = (500.0, 5000.0)
+    mua_lowpass_hz: float = Field(default=400.0, gt=0)
+    mua_rate_hz: float = Field(default=1000.0, gt=0)
+
+    @model_validator(mode="after")
+    def _mua_fits(self) -> MuaParams:
+        if self.mua_band_hz[0] >= self.mua_band_hz[1]:
+            raise ValueError(f"mua_band_hz ends at or below where it begins: {self.mua_band_hz}")
+        _fits("mua_lowpass_hz", self.mua_lowpass_hz, self.mua_rate_hz)
+        return self
+
+
+class SignalParams(LfpParams, MuaParams):
+    """Both signals' together. Each has a type of its own in the database, so that a change to the one makes no second
+    set of the other."""
+
+
+MODELS: dict[str, type[_Preprocessing] | type[_Signal]] = {
     "preprocessing_ap": PreprocessingApParams,
     "preprocessing_lf": PreprocessingLfParams,
+    "lfp": LfpParams,
+    "mua": MuaParams,
 }
 
 

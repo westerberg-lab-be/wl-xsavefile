@@ -632,7 +632,7 @@ def test_computed_tables_are_in_dependency_order():
     actually proves.
     """
     from wl_xsavefile import daemon
-    from wl_xsavefile.schema import core, coverage, timebase
+    from wl_xsavefile.schema import core, coverage, ephys, timebase
 
     names = [table.__name__ for table in daemon._computed_tables()]
 
@@ -642,6 +642,8 @@ def test_computed_tables_are_in_dependency_order():
     assert names.index(core.Segment.__name__) < names.index(
         timebase.TimingProvenance.__name__
     )
+    # In one pass a probe's channels are looked at and its signals made of them.
+    assert daemon._AFTER_THE_LINKS == (ephys.Preprocessing, ephys.Signal) == tuple(daemon._computed_tables()[-2:])
 
 
 def test_every_computed_table_is_a_daemon_stage():

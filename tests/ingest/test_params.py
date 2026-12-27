@@ -63,8 +63,8 @@ def test_a_nested_unknown_key_inside_params_is_not_rejected(layout):
     shared by preprocessing, artifact removal, clustering, LFP, MUA and eye
     detection, each with its own parameter shape, and nothing anywhere in this
     codebase (checked: `wl_xsavefile/schema/paramset.py` stores `params` as an
-    opaque content-hashed blob; `ephys/params.py` has the keys of the two
-    preprocessing types alone) records which keys are "known" for this
+    opaque content-hashed blob; `ephys/params.py` has the keys of the
+    preprocessing and signal types alone) records which keys are "known" for this
     `paramset_type`. Rejecting an "unknown"
     key inside `params` would mean rejecting against a reference set this
     module does not have and cannot invent without silently making up a policy
@@ -106,6 +106,21 @@ def test_preprocessing_params_are_refused_and_the_way_to_choose_them_named(layou
 
     with pytest.raises(ValueError, match=rf"{PARAMS_FILENAME}.*{paramset_type}.*ephys\.choose_preprocessing"):
         register_session_params(session_layout, prefix=prefix)
+    assert paramset.ParamSet.keys() == before
+
+
+@pytest.mark.parametrize("paramset_type", ["lfp", "mua"])
+def test_the_signals_params_are_refused_since_only_the_defaults_are_used(layout, paramset_type):
+    from wl_xsavefile.schema import paramset
+
+    session_layout, prefix = layout
+    (session_layout.dir / PARAMS_FILENAME).write_text(f"paramset_type: {paramset_type}\nparams: {{}}\n")
+    paramset.activate(prefix=prefix)
+    before = paramset.ParamSet.keys()
+
+    with pytest.raises(ValueError, match=rf"{PARAMS_FILENAME}.*{paramset_type}.*lab's own") as refused:
+        register_session_params(session_layout, prefix=prefix)
+    assert "choose_preprocessing" not in str(refused.value)
     assert paramset.ParamSet.keys() == before
 
 

@@ -17,7 +17,10 @@ or on fetch -- measured at 31,488 float32 values becoming 488 bytes.
 from __future__ import annotations
 
 import datetime
+import json
 import re
+from collections.abc import Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import datajoint as dj
@@ -25,7 +28,7 @@ import numpy as np
 
 from wl_xsavefile.ephys import geometry
 from wl_xsavefile.ephys.params import MODELS, built, checked
-from wl_xsavefile.schema import DEFAULT_PREFIX, core, paramset, pipeline, request
+from wl_xsavefile.schema import DEFAULT_PREFIX, core, paramset, pipeline, request, timebase
 from wl_xsavefile.timebase.sync_wave import ClockMap
 
 if TYPE_CHECKING:
@@ -337,8 +340,6 @@ class ProbeCensus(dj.Computed):
         """Read the run once. A landed file does not change, so what could not
         be read is recorded as a problem rather than raised, which would fail
         the segment on every pass and record nothing."""
-        from pathlib import Path
-
         from wl_xsavefile.ephys.spikeglx_probes import read_run, unmatched_probe_files
         from wl_xsavefile.schema import ingest
         from wl_xsavefile.timebase.clock import nidq_files
@@ -417,8 +418,6 @@ class ProbeClock(dj.Computed):
         """Read the wave in both files. A fault of this probe's own files is its row's `reason` and stops no other
         probe; files that are gone raise, as every stage's do, and are never recorded as a probe without the wave
         (`ephys/spikeglx_probes.py::fit_probe_clock`)."""
-        from pathlib import Path
-
         from wl_xsavefile.ephys.spikeglx_probes import fit_probe_clock
         from wl_xsavefile.schema import ingest
 
@@ -448,7 +447,6 @@ def probe_session_s(key: dict, sample: np.ndarray) -> np.ndarray:
 
     Two maps in turn: the probe's to the NI card's clock, then the segment's from there to session time
     (`core.Segment.offset_s` and `timebase.SystemTimebase`'s rate)."""
-    from wl_xsavefile.schema import timebase
     from wl_xsavefile.timebase.segments import rate_fit_from_row
 
     rate_hz = (ProbeClock & _clock_key(key)).fetch1("sample_rate_hz")
@@ -469,6 +467,8 @@ def _clock_key(key: dict) -> dict:
 #: `ParamSet.paramset_type` of the parameters each band is filtered by.
 _PREPROCESSING_TYPE = {"ap": "preprocessing_ap", "lf": "preprocessing_lf"}
 _BAND_OF = {paramset_type: band for band, paramset_type in _PREPROCESSING_TYPE.items()}
+#: The band each signal is made of. Its `ParamSet.paramset_type` is the signal's own name.
+_BAND_OF_SIGNAL = {"lfp": "lf", "mua": "ap"}
 
 
 @schema
@@ -575,8 +575,6 @@ class Preprocessing(dj.Computed):
                      params: dict) -> tuple:
         """The problem or the channels (`ephys/preprocessing.py::look`). A fault of this probe's files, or of the
         parameters, is its row's; files that are gone and every fault of the machine raise and leave none."""
-        from pathlib import Path
-
         from wl_xsavefile.ephys.preprocessing import look
 
         problem, channels = look(Path(session_dir) / key["system"] / key["segment_id"], key["system"], stream,
@@ -592,26 +590,28 @@ class Preprocessing(dj.Computed):
         self.Channel.insert(channels)
 
 
-def _default_params() -> dict[str, dict]:
-    """Each band's default parameters, by type. They are every probe's, so they may not label a channel."""
-    defaults = {paramset_type: checked(paramset_type, {}) for paramset_type in _BAND_OF}
+def _default_params(types: Iterable[str] = tuple(_BAND_OF)) -> dict[str, dict]:
+    """The default parameters of each of `types`, by default each band's. They are every probe's, so they may not label
+    a channel."""
+    defaults = {paramset_type: checked(paramset_type, {}) for paramset_type in types}
     for paramset_type, params in defaults.items():
-        if params["labels"]:
+        if params.get("labels"):
             raise ValueError(f"the default {paramset_type} parameters label channels, and they are for every probe")
     return defaults
 
 
-def _default_sets():
-    """The registered default sets, as a query: found by what they hold, since an index says nothing."""
+def _default_sets(types: Iterable[str] = tuple(_BAND_OF)):
+    """The registered default sets of `types`, as a query: found by what they hold, since an index says nothing."""
     return paramset.ParamSet.proj() & (paramset.ParamSet & [
         {"paramset_type": paramset_type, "param_hash": paramset.content_hash(params)}
-        for paramset_type, params in _default_params().items()])
+        for paramset_type, params in _default_params(types).items()])
 
 
 def register_default_paramsets() -> dict[str, int]:
-    """The default parameters of each band, which `Preprocessing.key_source` waits for, by type."""
+    """The default parameters of each band and of each signal, which the `key_source` of `Preprocessing` and of `Signal`
+    wait for, by type."""
     return {paramset_type: paramset.register(paramset_type, params)
-            for paramset_type, params in _default_params().items()}
+            for paramset_type, params in _default_params((*_BAND_OF, *_BAND_OF_SIGNAL)).items()}
 
 
 def choose_preprocessing(key: dict, band: Literal["ap", "lf"], params: dict) -> dict:
@@ -662,10 +662,15 @@ def bands_waiting(session_key: dict) -> tuple[int, int]:
             - (Preprocessing & "by_default" & {"paramset_type": paramset_type}).proj(
                 by="paramset_idx", of="paramset_type"))
         for paramset_type in _BAND_OF if paramset_type not in registered)
-    # From the list of job tables, since `Preprocessing.jobs` would make one that is not there.
-    failed = sum(len(job.errors.restrict(owed.proj(), semantic_check=False)) for job in schema.jobs
-                 if job.target.full_table_name == Preprocessing().full_table_name)
+    failed = len(_failures(Preprocessing, owed))
     return failed, len(owed) + unnamed - failed
+
+
+def _failures(table, owed) -> list[dict]:
+    """The jobs of `table` that failed, of the rows `owed`."""
+    # From the list of job tables, since `table.jobs` would make one that is not there.
+    return [row for job in schema.jobs if job.target.full_table_name == table().full_table_name
+            for row in job.errors.restrict(owed.proj(), semantic_check=False).proj().to_dicts()]
 
 
 def probes_without_a_place(session_key: dict) -> list[str]:
@@ -683,8 +688,6 @@ def filtered_recording(key: dict) -> BaseRecording:
     """The filtered samples of one probe in one segment in one band, in float32 microvolts, by the row `key` names
     (`held_preprocessing` gives it): worked out from the raw files when they are read. Raises ValueError where the row
     has a `problem`."""
-    from pathlib import Path
-
     from wl_xsavefile.ephys.chain import Labels, filtered
     from wl_xsavefile.ephys.preprocessing import open_segment
 
@@ -699,6 +702,208 @@ def filtered_recording(key: dict) -> BaseRecording:
     rows = [found[electrode] for electrode in recording.get_property("electrode").tolist()]
     return filtered(recording, MODELS[where["paramset_type"]](**params), Labels(
         recording.channel_ids.tolist(), [row["label"] for row in rows], [bool(row["interpolated"]) for row in rows]))
+
+
+@schema
+class Signal(dj.Computed):
+    definition = """
+    # The LFP or the MUA of one probe in one segment, by one row of
+    # Preprocessing (design spec 2026-12-25-neural-signals-design.md section
+    # 4). No sample is here: they are in the file `path` names, in the folder
+    # of the session's signals on scratch (`signal_path`), with each one's
+    # session time. `open_signal` reads it. Key: (subject, session_datetime,
+    # insertion_number, system, segment_id, paramset_type, paramset_idx,
+    # signal_type, signal_idx).
+    #
+    # Made for the Preprocessing row that holds, by the lab's own parameters.
+    # A row whose filters no longer hold stays, file and all, and
+    # `held_signal` never names it. A change of the lab's parameters in a
+    # later version makes no second signal of a probe that has one.
+    #
+    # Freeing the session's scratch copy takes the files and these rows
+    # along, and they are made again when it is back.
+    #
+    # The two clocks, the probe's and the system's, are referred to because
+    # every time in the file is by them: made again, each takes the signal
+    # along.
+    -> Preprocessing
+    -> paramset.ParamSet.proj(signal_type='paramset_type', signal_idx='paramset_idx')
+    ---
+    kind             : enum('lfp','mua')
+    problem = ''     : varchar(255)    # why there is no signal, cut to fit; the columns below are then null
+    -> [nullable] ProbeClock
+    -> timebase.SystemTimebase
+    path = null      : varchar(512)    # in the folder of the session's signals
+    digest = null    : char(64)        # the file's blake3
+    n_bytes = null   : bigint unsigned # and its size
+    rate_hz = null   : double          # samples a second by the probe's own clock
+    n_samples = null : bigint unsigned # of each channel
+    scale_uv = null  : double          # (uV) one step of the stored numbers
+    edge_ms = null   : double          # values so near the file's two ends are not to be trusted; near a gap, left out
+    early_ms = null  : double          # how long before a sudden step a tenth of its height is reached
+    made_at          : datetime(6)     # naive UTC
+    """
+
+    class Gap(dj.Part):
+        definition = """
+        # What the probe did not record, in session time.
+        # Key: (..., signal_idx, start_s).
+        -> master
+        start_s : double
+        ---
+        stop_s  : double
+        """
+
+    @property
+    def key_source(self):
+        """Each row of `Preprocessing` that holds and has no signal yet, by the lab's parameters for its signal, once
+        its probe's clock and its system's are there."""
+        # Each insertion with the stream of its probe in each segment, where that has its clock.
+        clocked = ((ProbeInsertion.proj(serial="probe_serial") * ProbeCensus.Probe.proj(recorded="probe_serial"))
+                   & "serial = recorded" & ProbeClock.proj()).proj()
+        lab = _default_sets(_BAND_OF_SIGNAL).proj(signal_type="paramset_type", signal_idx="paramset_idx")
+        owed = _holding() - Signal.proj(by="signal_idx", of="signal_type")
+        timed = owed & [clocked.proj(at="stream"), "`system` != 'spikeglx'"] & timebase.SystemTimebase.proj()
+        return (timed * lab) & [f"paramset_type = '{_PREPROCESSING_TYPE[band]}' AND signal_type = '{kind}'"
+                                for kind, band in _BAND_OF_SIGNAL.items()]
+
+    # Three-part make, as `Preprocessing`'s and for its reason.
+
+    def make_fetch(self, key: dict) -> tuple:
+        """What `Preprocessing` read and what it found; the signal's parameters; and the clocks."""
+        looked = {k: key[k] for k in Preprocessing.primary_key}
+        session_dir, stream, _electrodes, sites, filters = Preprocessing().make_fetch(looked)
+        below = (Preprocessing & looked).fetch1("problem")
+        channels = (Preprocessing.Channel & looked).to_dicts(order_by="electrode")
+        params = (paramset.ParamSet & {"paramset_type": key["signal_type"], "paramset_idx": key["signal_idx"]}
+                  ).fetch1("params")
+        clock = None
+        if stream is not None:
+            method, reason, probe_s, ni_s = (ProbeClock & key & {"stream": stream}).fetch1(
+                "method", "reason", "knots_probe_s", "knots_ni_s")
+            clock = {"method": method, "reason": reason, "probe_s": probe_s.tolist(), "ni_s": ni_s.tolist()}
+        offset_s = (core.Segment & {k: key[k] for k in core.Segment.primary_key}).fetch1("offset_s")
+        rate = (timebase.SystemTimebase & {k: key[k] for k in timebase.SystemTimebase.primary_key}).fetch1()
+        return session_dir, stream, sites, filters, below, channels, params, clock, offset_s, rate
+
+    def make_compute(self, key: dict, session_dir: str, stream: str | None, sites: list[dict], filters: dict,
+                     below: str, channels: list[dict], params: dict, clock: dict | None, offset_s: float,
+                     rate: dict) -> tuple:
+        """The signal, written, or why there is none (`ephys/making.py::make`). Files that are gone and every fault of
+        the machine raise, and leave neither a row nor a file."""
+        from spikeinterface import __version__
+
+        from wl_xsavefile.ephys.making import Times, make
+        from wl_xsavefile.timebase.segments import rate_fit_from_row
+
+        if below:
+            return below, None, None, None
+        kind = key["signal_type"]
+        name = (f"insertion{key['insertion_number']}.{stream or key['system']}.{kind}."
+                f"{key['paramset_idx']}-{key['signal_idx']}.h5")
+        path = Path(key["system"], key["segment_id"], name)
+        found = {row["electrode"]: (row["label"], bool(row["interpolated"])) for row in channels}
+        probes = ClockMap(np.array(clock["probe_s"]), np.array(clock["ni_s"])) if clock else None
+        problem, made = make(
+            Path(session_dir) / key["system"] / key["segment_id"], key["system"], stream, sites,
+            MODELS[key["paramset_type"]](**filters), found, kind, MODELS[kind](**params),
+            Times(probes, rate_fit_from_row(rate).scale, offset_s), signals_dir(session_dir) / path,
+            {"parameters": json.dumps({**filters, **params}), "software": f"SpikeInterface {__version__}",
+             "clock_method": clock["method"] if clock else key["system"],
+             "clock_reason": clock["reason"] if clock else ""})
+        return problem, made, str(path), stream
+
+    def make_insert(self, key: dict, problem: str, made, path: str | None, stream: str | None) -> None:
+        row = {**key, "kind": key["signal_type"], "problem": problem[:255],
+               "made_at": datetime.datetime.now(datetime.UTC).replace(tzinfo=None)}
+        if made is None:
+            self.insert1(row)
+            return
+        session_dir = _session_dir(key)
+        if not session_dir.is_dir():
+            # Freed while the file was made, and its signals' rows and files with it.
+            (signals_dir(session_dir) / path).unlink(missing_ok=True)
+            raise FileNotFoundError(f"{session_dir} is gone, and so is what its signals were made of")
+        self.insert1({**row, "stream": stream, "path": path, "digest": made.digest,
+                      "n_bytes": made.n_bytes, "rate_hz": made.rate_hz, "n_samples": made.n_samples,
+                      "scale_uv": made.scale_uv, "edge_ms": made.edge_ms, "early_ms": made.early_ms})
+        self.Gap.insert([{**key, "start_s": start_s, "stop_s": stop_s} for start_s, stop_s in made.gaps])
+
+
+def _holding():
+    """Every row of `Preprocessing` that holds, for the whole database at once: `held_preprocessing`'s rule, for a row
+    that is there."""
+    where = (*SegmentConfig.primary_key, "paramset_type")
+    chosen_at = "CONCAT(chosen_at, LPAD(paramset_idx, 10, '0'))"
+    looked_at = "CONCAT(looked_at, LPAD(paramset_idx, 10, '0'))"
+    chosen = PreprocessingChoice.proj(at=chosen_at) * dj.U(*where).aggr(PreprocessingChoice, last=f"MAX({chosen_at})")
+    by_default = Preprocessing & "by_default"
+    made = by_default.proj(at=looked_at) * dj.U(*where).aggr(by_default, first=f"MIN({looked_at})")
+    without_a_choice = made.proj() - PreprocessingChoice.proj(by="paramset_idx")
+    return Preprocessing.proj() & [(chosen & "at = last").proj(), without_a_choice & (made & "at = first").proj()]
+
+
+def held_signal(key: dict, kind: Literal["lfp", "mua"]) -> dict | None:
+    """**Which `Signal` row is the one to use** for one probe in one segment (`key`, a `SegmentConfig`): that of the
+    filters that hold (`held_preprocessing`), the first one made of them. The key of that row, which may have a
+    `problem`, or not be made yet. None where `held_preprocessing` gives none or the lab's parameters are not
+    registered."""
+    looked = held_preprocessing(key, _BAND_OF_SIGNAL[kind])
+    if looked is None:
+        return None
+    if made := (Signal & looked & {"kind": kind}).keys(order_by=("made_at", "signal_idx"), limit=1):
+        return made[0]
+    lab = _default_sets((kind,)).keys()
+    return {**looked, "signal_type": kind, "signal_idx": lab[0]["paramset_idx"]} if lab else None
+
+
+def signals_waiting(session_key: dict) -> tuple[int, int]:
+    """How many signals the session still lacks, each of which needs its raw files: those whose job failed, and those
+    not run yet, among them those whose probe has no clock. A band that was not looked at yet is `bands_waiting`'s to
+    count."""
+    owed = (_holding() & session_key) - Signal.proj(by="signal_idx", of="signal_type")
+    failed = len({tuple(row[name] for name in Preprocessing.primary_key) for row in _failures(Signal, owed)})
+    return failed, len(owed) - failed
+
+
+def _session_dir(key: dict) -> Path:
+    from wl_xsavefile.schema import ingest
+
+    return Path((ingest.Ingestion & {k: key[k] for k in pipeline.Session.primary_key}).fetch1("session_dir"))
+
+
+def signals_dir(session_dir: Path | str) -> Path:
+    """Where a session's signals are: beside its folder. In it they would be archived with it, and `free_session`
+    refuses a file there that the archive lacks. It holds no manifest, so the watcher passes it by."""
+    session_dir = Path(session_dir)
+    return session_dir.parent / f".{session_dir.name}{SIGNALS}"
+
+
+#: What `signals_dir`'s name ends in.
+SIGNALS = ".signals"
+
+
+def signal_path(key: dict) -> Path:
+    """The file of the `Signal` row `key` names. Raises ValueError where that has a `problem`."""
+    row = (Signal & {k: key[k] for k in Signal.primary_key}).fetch1()
+    if row["problem"]:
+        raise ValueError(f"there is no {row['kind']} of {row['segment_id']}: {row['problem']}")
+    return signals_dir(_session_dir(row)) / row["path"]
+
+
+def open_signal(key: dict):
+    """The signal of the `Signal` row `key` names (`held_signal` gives it), as `ephys/signal_file.py::Signal`. The whole
+    file is read once, to know it for the one that was written."""
+    from wl_xsavefile.ephys import signal_file
+
+    digest = (Signal & {k: key[k] for k in Signal.primary_key}).fetch1("digest")
+    return signal_file.open_signal(signal_path(key), digest)
+
+
+def forget_signals(where: dict) -> None:
+    """Remove the rows of `Signal` under `where`, but not their files."""
+    (Signal.Gap & where).delete_quick()
+    (Signal & where).delete_quick()
 
 
 @schema
@@ -903,52 +1108,6 @@ class QualityMetrics(dj.Manual):
         """
 
 
-@schema
-class LFP(dj.Manual):
-    definition = """
-    # Provenance for one LFP product. Key: (subject, session_datetime,
-    # montage_id, activation_id, insertion_number, paramset_type,
-    # paramset_idx).
-    #
-    # NO SAMPLE ARRAY, deliberately. Parent spec section 8.4 stores every
-    # continuous channel at 500 Hz -- 384 KB/s per probe, so ~5.5 GB per 2 h
-    # dual-probe session -- and parent spec section 3.3's storage tiers put the
-    # NWB on the NAS with no database tier at all. Declaring `lfp : <blob>`
-    # here would satisfy the blob rule and still be wrong. Design spec sections
-    # 3.4 and 6.
-    -> request.Activation
-    -> ProbeInsertion
-    -> paramset.ParamSet
-    ---
-    output_rate_hz : float  # 500 is the lab default (parent spec section 8.4)
-    artifact_host  : varchar(64)
-    artifact_share : varchar(64)
-    artifact_path  : varchar(255)
-    """
-
-
-@schema
-class MUA(dj.Manual):
-    definition = """
-    # Provenance for one MUA-envelope product. Same shape and same reasoning as
-    # LFP above -- no sample array. Key: (subject, session_datetime,
-    # montage_id, activation_id, insertion_number, paramset_type,
-    # paramset_idx).
-    #
-    # The envelope is computed from the 500-5000 Hz band BEFORE any decimation
-    # (parent spec section 8.4), and its low-pass must sit at <=200 Hz or the
-    # envelope itself aliases at a 500 Hz output rate.
-    -> request.Activation
-    -> ProbeInsertion
-    -> paramset.ParamSet
-    ---
-    output_rate_hz : float
-    artifact_host  : varchar(64)
-    artifact_share : varchar(64)
-    artifact_path  : varchar(255)
-    """
-
-
 def register_probe_type(part_number: str) -> None:
     """Declare `part_number` and every electrode of it. Idempotent.
 
@@ -1029,6 +1188,7 @@ def link_insertions(session_key: dict) -> int:
     sort -- raises instead of taking the sort with it. What `Preprocessing`
     found is another matter: a link that changes takes it along, and the next
     pass looks at the other probe (`_forget_preprocessing`)."""
+    files = _signal_files(session_key)
     reports = {int(r["insertion_number"]): r for r in (InsertionReport & session_key).to_dicts()}
     positions = {int(p["insertion_number"]): p for p in (core.PlacedPosition & session_key).to_dicts()}
     times = {(row["system"], row["segment_id"]): (row["start_s"], row["end_s"])
@@ -1062,7 +1222,16 @@ def link_insertions(session_key: dict) -> int:
             # A report names a probe: one about another serial than the position's is about another probe.
             changed += _link({**session_key, "insertion_number": number}, serial,
                              report if report and report["probe_serial"] == serial else None, segments)
+    # Only now: had the change been taken back, the rows would name them still.
+    for path in files - _signal_files(session_key):
+        path.unlink(missing_ok=True)
     return changed
+
+
+def _signal_files(session_key: dict) -> set[Path]:
+    """Every file that a `Signal` row of the session names."""
+    paths = (Signal & session_key & "path IS NOT NULL").to_arrays("path").tolist()
+    return {signals_dir(_session_dir(session_key)) / path for path in paths} if paths else set()
 
 
 def _link(where: dict, serial: str, report: dict | None, segments: dict) -> int:
@@ -1118,6 +1287,7 @@ def _forget_preprocessing(where: dict) -> None:
             f"insertion {where['insertion_number']}'s link to its probe is to change, and a person has chosen "
             f"parameters for the probe as it is linked now: {len(chosen)} PreprocessingChoice row(s), the first for the "
             f"{first['band']} band of {first['segment_id']}. Delete them if the correction is right")
+    forget_signals(where)
     (Preprocessing.Channel & where).delete_quick()
     (Preprocessing & where).delete_quick()
 
@@ -1183,5 +1353,6 @@ def activate(prefix: str = DEFAULT_PREFIX) -> None:
     core.activate(prefix=prefix)
     paramset.activate(prefix=prefix)
     request.activate(prefix=prefix)
+    timebase.activate(prefix=prefix)
     if not schema.is_activated():
         schema.activate(f"{prefix}ephys", create_tables=True)

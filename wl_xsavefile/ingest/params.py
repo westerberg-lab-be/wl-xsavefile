@@ -41,7 +41,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from wl_xsavefile.contracts.paths import SessionLayout
-from wl_xsavefile.ephys.params import MODELS
+from wl_xsavefile.ephys.params import MODELS, PreprocessingApParams, PreprocessingLfParams
 from wl_xsavefile.schema import DEFAULT_PREFIX, paramset
 
 PARAMS_FILENAME = "session_params.yaml"
@@ -60,8 +60,9 @@ class SessionParams(BaseModel):
     clustering, LFP, MUA and eye detection, storing `params` as an opaque
     content-hashed blob. Which keys are valid for a `paramset_type` is known
     for the types in `ephys/params.py::MODELS` alone, the two preprocessing
-    ones since 2026-12-26, and `register_session_params` refuses those here.
-    This module cannot enforce a key set that does not exist yet, so for any other
+    ones since 2026-12-26 and the two signals' since 2026-12-27, and
+    `register_session_params` refuses those here. This module cannot
+    enforce a key set that does not exist yet, so for any other
     type a typo *inside* `params` (`nblocks` where a clustering consumer
     expects `n_blocks`) is not caught here — seeded that way on purpose. See
     `test_a_nested_unknown_key_inside_params_is_not_rejected` for the check
@@ -84,10 +85,11 @@ def register_session_params(
     session's own parameter file was broken is exactly the silent-default
     failure section 5.4 exists to prevent.
 
-    So is a file for the filters (`ephys/params.py::MODELS`), whatever it
-    says. `ephys.Preprocessing` takes a set only by a choice made for one probe
-    in one segment, and this file names no probe: registered from here it would
-    hold for none, and the defaults would run in silence.
+    So is a file for the filters or the signals (`ephys/params.py::MODELS`),
+    whatever it says. `ephys.Preprocessing` takes a set only by a choice made
+    for one probe in one segment, and this file names no probe: registered from
+    here it would hold for none, and the defaults would run in silence. `ephys.Signal` takes
+    the lab's own sets alone.
 
     `OSError` from `path.exists()` or `path.read_text()` -- a permissions
     fault, a transient NFS read error -- is folded into that same ValueError
@@ -189,10 +191,16 @@ def register_session_params(
     except (OSError, yaml.YAMLError, ValidationError, TypeError) as exc:
         raise ValueError(f"{PARAMS_FILENAME} is not valid: {exc}") from exc
 
-    if declared.paramset_type in MODELS:
+    model = MODELS.get(declared.paramset_type)
+    if model in (PreprocessingApParams, PreprocessingLfParams):
         raise ValueError(
             f"{PARAMS_FILENAME} gives {declared.paramset_type} parameters, which it cannot: they are chosen for one "
             "probe in one segment, once the session has landed, by `ephys.choose_preprocessing`. Take the file away"
+        )
+    if model is not None:
+        raise ValueError(
+            f"{PARAMS_FILENAME} gives {declared.paramset_type} parameters, which it cannot: every probe's signals are "
+            "made with the lab's own. Take the file away"
         )
 
     # ParamSet.paramset_type : varchar(32) (wl_xsavefile/schema/paramset.py).
