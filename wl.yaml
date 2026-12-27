@@ -503,7 +503,10 @@ learnings:
       through the header, by another reader; and tests run side
       by side, each worker with its own database, hiding that two of them met
       other files' rows on CI, so the suite runs once in one process before a
-      merge that adds database tests.
+      merge that adds database tests; and a test's temporary folder lying
+      inside the checkout, so that a copy of the checkout into it copied
+      itself until the disk was full; and hdmf storing a column of whole
+      numbers as integers where the layout has floats.
 
 tools:
   - name: kiosk-lane-whole-lines

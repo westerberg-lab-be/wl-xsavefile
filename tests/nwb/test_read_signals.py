@@ -253,15 +253,15 @@ print(min(took))
 """
 
 
-def test_a_second_of_an_hour_costs_little(tmp_path, monkeypatch):
+def test_a_second_of_an_hour_costs_little(large_folder, monkeypatch):
     """1000 samples a second of 384 channels: 2.8 GB. Read: the bytes that the two datasets' chunks come to."""
-    n, path = 3_600_000, tmp_path / "hour.nwb"
+    n, path = 3_600_000, large_folder / "hour.nwb"
     from tests.nwb.signal_files import found
     from wl_xsavefile.nwb.signals import join
     from wl_xsavefile.nwb.trim import BlockSet
 
     on = list(range(384))
-    part = join("mua", "P", [found(tmp_path, "mua", on, 0, 2)], BlockSet(((0.0, 2.0),)), on)
+    part = join("mua", "P", [found(large_folder, "mua", on, 0, 2)], BlockSet(((0.0, 2.0),)), on)
     numbered(write(path, [_probe("P", 1, on)], [part]))
     with h5py.File(path, "r+") as handle:
         series = handle["processing/ecephys/MUA_insertion-1"]

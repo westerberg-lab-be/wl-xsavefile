@@ -330,11 +330,11 @@ result = part.n_samples
 """
 
 
-def test_a_large_signal_is_written_in_little_memory(tmp_path):
+def test_a_large_signal_is_written_in_little_memory(large_folder):
     """600 MB of one signal, which a probe has in a quarter of an hour."""
     n = 800_000
-    source = tmp_path / "big.h5"
-    small = found(tmp_path, "mua", list(range(384)), 0, 1)
+    source = large_folder / "big.h5"
+    small = found(large_folder, "mua", list(range(384)), 0, 1)
     with h5py.File(small.path, "r") as old, h5py.File(source, "w") as new:
         new.attrs.update(old.attrs)
         new["electrode"], new["gaps_s"] = old["electrode"][:], np.zeros((0, 2))
@@ -344,8 +344,8 @@ def test_a_large_signal_is_written_in_little_memory(tmp_path):
         block = np.repeat((np.arange(50_000) % 500).astype(np.int16)[:, None], 384, axis=1)
         for start in range(0, n, len(block)):
             stored[start:start + len(block)] = block
-    written, peak = peak_of(BUILD, source, tmp_path / "big.nwb")
+    written, peak = peak_of(BUILD, source, large_folder / "big.nwb")
     assert written == n and peak < 1_000_000_000, f"{peak / 1e6:.0f} MB"
-    with h5py.File(tmp_path / "big.nwb", "r") as handle:
+    with h5py.File(large_folder / "big.nwb", "r") as handle:
         data = handle["processing/ecephys/MUA_insertion-1/data"]
         np.testing.assert_array_equal(data[555_000:555_010, 383], np.arange(555_000, 555_010) % 500)

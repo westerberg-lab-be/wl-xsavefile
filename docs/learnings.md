@@ -531,3 +531,21 @@ the other 42 failed jobs where a report shows 20.
 - **Cost:** a red `main` for five hours, and a second round of CI (2026-12-26).
 - **Rule:** before a merge that adds database tests, the suite runs once in one process: a draft pull request does it. A
   test looks at its own rows, or holds whatever other files have left.
+
+## A copy of the checkout into a test's folder can copy itself
+
+On the lab's workstation a run's temporary folder is inside the checkout (`env/tmp`). A test that copied the checkout into its own
+folder, to try faults on the copy, copied that copy too, and so on, in six workers.
+
+- **Cost:** the workstation's disk full for about twenty minutes, 3 TB, until the folder was deleted (2026-12-27).
+- **Rule:** a copy to try faults on is made with `git archive` or `git clone`, outside every checkout, and never by copying the
+  working folder. A run that writes more than 5 GB looks at the free space first and has an upper limit. A test that writes a
+  large file deletes it when it ends, also when it fails (`tests/nwb/conftest.py`).
+
+## A column of whole numbers is stored as integers
+
+hdmf stores a table's column as the numbers come. A gap that began at 11 s exactly made `start_s` a column of integers, which the
+layout has as floats, and the reader refused the file. Every other fixture had times with decimals.
+
+- **Cost:** none; the reader's first test met it (2026-12-27).
+- **Rule:** a writer makes a column's kind itself (`float(...)`), and a test gives it whole numbers.

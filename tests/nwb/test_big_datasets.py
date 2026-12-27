@@ -16,11 +16,11 @@ PEAK = 600_000_000
 
 
 @pytest.fixture(scope="module")
-def big(tmp_path_factory):
+def big(shared_large_folder):
     """A valid NWB file with one signal of 1.5 GB, which compresses to a few megabytes."""
     from tests.nwb.test_correct import _file
 
-    path = _file(tmp_path_factory.mktemp("big") / "big.nwb")
+    path = _file(shared_large_folder / "big.nwb")
     with h5py.File(path, "r+") as handle:
         stored = handle["analysis/lab_note"].create_dataset(
             "signal", shape=(ROWS, CHANNELS), dtype="<i2", chunks=(1000, 32), shuffle=True, compression="gzip",
@@ -28,8 +28,7 @@ def big(tmp_path_factory):
         block = np.repeat((np.arange(100_000) % 1000).astype("<i2")[:, None], CHANNELS, axis=1)
         for start in range(0, ROWS, len(block)):
             stored[start:start + len(block)] = block
-    yield path
-    path.unlink()
+    return path
 
 
 STEPS = {
@@ -71,8 +70,8 @@ SAID = {"checksums": [f"({ROWS}, {CHANNELS})"], "publish and move": True, "inspe
 
 
 @pytest.mark.parametrize("step", STEPS)
-def test_no_step_holds_a_whole_dataset(step, big, tmp_path):
-    result, peak = peak_of(STEPS[step], big, tmp_path)
+def test_no_step_holds_a_whole_dataset(step, big, large_folder):
+    result, peak = peak_of(STEPS[step], big, large_folder)
     assert step not in SAID or result == SAID[step]
     assert peak < PEAK, f"{peak / 1e6:.0f} MB"
 
