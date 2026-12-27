@@ -1,0 +1,17 @@
+{
+ "about": "a second canonical over the same session and montage, after a person called every channel of the first probe dead, so that it has neither signal, and says why",
+ "activation_id": 1,
+ "case": "signals-failed",
+ "frozen_on": "2026-12-27",
+ "layout": 8,
+ "montage_id": "1",
+ "session_datetime": "2024-02-08T09:00:00+00:00",
+ "spec": {
+  "kind": "signals-failed",
+  "layout": 8,
+  "of": "signals"
+ },
+ "subject": "frzsig01",
+ "supersedes_activation_id": 0,
+ "wl_xsavefile_commit": "ffe8ebe8648ea73154b4cb7a2e0a3e10b7fda1bb"
+}

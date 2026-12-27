@@ -1,0 +1,22 @@
+{
+ "about": "a synthetic session of 5 s with two probes that saved eight channels each, on other sites and not in their order, recorded first the second insertion and then the first (tests/schema/signal_sessions.py): the LFP and MUA of both. By a person's labels the first probe has a dead channel that its neighbours stand in for and one without any in reach, a noisy one and one out of the brain; the second missed 0.2 s. A slow wave and a burst are planted at 1.5 s on one channel of each. Canonical over montage 1",
+ "activation_id": 0,
+ "case": "signals",
+ "frozen_on": "2026-12-27",
+ "layout": 8,
+ "montage_id": "1",
+ "session_datetime": "2024-02-08T09:00:00+00:00",
+ "spec": {
+  "kind": "signals",
+  "layout": 8,
+  "serials": [
+   "18408400011",
+   "18408400022"
+  ],
+  "session_id": "2024-02-08_01",
+  "subject": "frzsig01"
+ },
+ "subject": "frzsig01",
+ "supersedes_activation_id": null,
+ "wl_xsavefile_commit": "ffe8ebe8648ea73154b4cb7a2e0a3e10b7fda1bb"
+}
