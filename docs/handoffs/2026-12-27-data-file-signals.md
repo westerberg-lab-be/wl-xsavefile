@@ -1,0 +1,176 @@
+# LFP and MUA in the data file: NWB layout 8
+
+Branch `feat/nwb-signals`. Design: `docs/superpowers/specs/2026-12-25-neural-signals-design.md`, sections 5 and 9; plan:
+`docs/superpowers/plans/2026-12-27-neural-signals-4-data-file.md`, Tasks 1 to 4. It builds on
+[LFP and MUA of every probe](2026-12-26-lfp-and-mua.md). Tasks 5 to 7 (the listing, the long work in a process of its own, and
+the whole branch) are not in it.
+
+| Where | What |
+|---|---|
+| `nwb/checksums.py` | A dataset is read a stretch at a time, whatever its size |
+| `nwb/signals.py` | `cut` and `join`: which samples a file gets, or why none. `add_signals`: the series and the two tables |
+| `nwb/assemble.py` | The file put together, and written in a process of its own |
+| `nwb/gather.py` | `Gathered.signals`: one `SignalPart` for each probe and kind. `readiness` waits for the signals |
+| `nwb/read.py` | `read_session(...).signals`, `signals_state`, `read_signal`, `SignalAbsent` |
+| `docs/fixtures/nwb/layout-8.json`, `v8/` | The declaration, and two frozen files to test a reader on |
+
+## The format, for wl-xcon
+
+Everything of layout 7 is as it was. A name in `<>` is the probe's electrode group: `insertion-<n>`, or `probe-<serial>` for a
+probe without a known insertion.
+
+| Path | What |
+|---|---|
+| `/processing/ecephys/LFP/<group>` | ElectricalSeries, the probe's LFP |
+| `/processing/ecephys/MUA_<group>` | ElectricalSeries, its MUA: the envelope of the spike band, never a count of spikes |
+| both: `data` | `int16`, samples x channels. `data` x its attribute `conversion` is **volts** |
+| both: `timestamps` | `float64`, one for each sample, **the file's session time in seconds**, as the trials' and the events'. They jump at a gap |
+| both: `electrodes` | For each column, its row in `/general/extracellular_ephys/electrodes` |
+| both: `filtering` | The filters in words |
+| `/processing/wl_xsavefile/neural_signals` | A row for each probe and kind, whether the file has it or not. No row: the session recorded no probe |
+| `/processing/wl_xsavefile/neural_signal_gaps` | A row for each stretch inside the file's runs without a sample |
+
+`/processing/ecephys` is there only if the file has a signal.
+
+**`neural_signals`**
+
+| Column | Kind | Unit | What |
+|---|---|---|---|
+| `group` | text | | The electrode group |
+| `signal` | text | | `lfp` or `mua` |
+| `state` | text | | `present`, `failed`, `no_samples`, `sites_differ`, `not_placed`, `stimulated` |
+| `reason` | text | | Why there is none, in words. With `present`: why one SpikeGLX file gave none |
+| `series` | text | | The series' path, or empty |
+| `sampling_rate_hz` | float | Hz | By the probe's own clock: 500 for LFP, 1000 for MUA |
+| `edge_ms` | float | ms | Within this of where a SpikeGLX file starts or ends, a value is there and not to be trusted. Beside lost samples, values that near are left out |
+| `early_ms` | float | ms | How long before a sudden step a tenth of its height shows. An onset finer than that needs the spikes or the raw data |
+| `filters` | JSON text | | A list of steps in order, below |
+| `reference` | text | | `global_cmr` (the median over the probe's usable channels was taken from each) or `none` |
+| `clock` | text | | `session` |
+| `clock_method` | text | | `sync_wave`, `file_header` or `same_as_system` |
+| `clock_reason` | text | | With `file_header`: why not by the wave |
+
+A number is NaN and a text empty where there is no signal. The states:
+
+| `state` | |
+|---|---|
+| `present` | The file has it |
+| `failed` | It could not be made |
+| `no_samples` | The probe recorded nothing inside the file's runs |
+| `sites_differ` | The probe's sites changed inside the file's runs, or are not in the file's electrode table |
+| `not_placed` | No insertion of the probe is known, so its channels were never looked at |
+| `stimulated` | The probe stimulated, and the artifacts are not removed yet |
+
+A step of `filters` has a `kind`, and:
+
+| `kind` | Its other keys |
+|---|---|
+| `align` | none: the channels, sampled one after another, were shifted to one time |
+| `highpass`, `bandpass`, `lowpass` | `family` (`butterworth`), `order` (of one pass), `corners_hz` (a list), `both_ways` (`true`: forward and backward, so without delay) |
+| `interpolate` | `electrodes`: the probe's own numbers (the column `electrode`) of those made of their neighbours |
+| `reference` | `mode`: as the column `reference` |
+| `rectify` | none: the absolute value |
+| `keep_one_in` | `n`: one sample in so many was kept |
+
+They are the words of the signal files on scratch (`ephys/chain.py::steps`, `ephys/signals.py::steps`).
+
+**`neural_signal_gaps`:** `group`, `signal`, `start_s`, `stop_s` (float, session seconds) and `why`:
+
+| `why` | |
+|---|---|
+| `not_recorded` | Samples were lost, or the probe was not recording yet, or no longer |
+| `between_segments` | SpikeGLX was stopped and started again |
+| `failed` | The signal could not be made of this SpikeGLX file; `reason` says why |
+
+Time between two of the file's runs is in neither table: the file holds nothing of it.
+
+**Four more columns of `/general/extracellular_ephys/electrodes`:** `lfp_label`, `mua_label` (text: `good`, `dead`, `noisy`,
+`outside_brain`, or empty where the file has no such signal) and `lfp_interpolated`, `mua_interpolated` (bool: the channel's
+signal is its neighbours').
+
+## How to read it
+
+    from wl_xsavefile.nwb.read import SignalAbsent, read_session, read_signal
+    session = read_session(path)
+    session.signals_state                       # "listed", "no_probe", or "older_layout" for layouts 1 to 7
+    info = session.signals["insertion-1", "lfp"]
+    info.state, info.reason, info.n_samples     # and every column above; a number that is not there is None
+    info.electrodes["lfp_label"]                # the electrode table's row of each column, in the columns' order
+    info.gaps["start_s"]
+    got = read_signal(path, "insertion-1", "lfp", channels=[4, 0], start_s=12.0, stop_s=13.0)
+    got.times, got.values                       # session seconds; float32 microvolts, samples x channels
+    got.electrodes, got.gaps                    # of the channels asked for, and the gaps the stretch meets
+
+- **The reader gives microvolts.** The file itself, read by pynwb, gives volts.
+- `channels` are column numbers from 0, the positions in `info.electrodes`, not the probe's site numbers. They come back in the
+  order asked for.
+- The stretch is `start_s` up to but not including `stop_s`. One without a sample is empty, not an error.
+- **`SignalAbsent`** has `state` and `reason`: a state of the table, or `older_layout`, `no_probe` or `unknown_group`. It is no
+  `ReadRefused`, since nothing is wrong with the file.
+- The frozen files are `docs/fixtures/nwb/v8/signals` and `signals-failed`. `expected.json` has a digest of every signal's samples.
+
+## How it behaves
+
+- **A file waits for its signals**, and for the filters before them, as for the probes' clocks. One that the recording cannot
+  give has a row that says so, and holds nothing. A job that a fault of the machine stopped holds the file, and is tried again.
+- **Several SpikeGLX files are joined** where the sites are the same. The numbers are kept in the largest of their steps.
+  An electrode called differently in two of them has the worse label: dead, noisy, outside the brain, good.
+- **A probe moved between runs** has the signals of the insertion that the file is of.
+- **The description** has each signal's state under `data_types.ephys`, and a note for each that is not there.
+- **A run shorter than its channel count in samples** (0.77 s of LFP on 384 channels) looks to nwbinspector like a table on its
+  side, which it calls critical. That finding, for these series alone, no longer makes a file invalid.
+- **A file is not begun without the room for it**, uncompressed, and a margin of a gigabyte or a twentieth
+  (`archive/room.py::require_room`). **It is written in a process of its own** (`apart`), since with HDF5 2.0 a disk that fills
+  during a write ends the process: the daemon then has an exception, no part of the file is left, and it is tried again. A
+  correction does both for its copy. `apart` now sends its arguments without copying them.
+
+## What each step does with a very large file
+
+One hour of one probe's MUA, 384 channels of noise: 2.8 GB of numbers, 1.6 GB as a file. On a Mac that others were using,
+2026-12-27, a process for each step:
+
+| Step | Time | Most memory |
+|---|---|---|
+| Writing it | 97 s | 0.53 GB |
+| Its checksums | 15 s | 0.28 GB |
+| Inspecting it | 1 s | 0.24 GB |
+| Publishing it: a copy, and both read | 30 s | 0.29 GB |
+| Reading one second, all channels | 0.03 s | 0.06 GB |
+| Reading one channel's whole hour | 1.1 s | 0.19 GB |
+
+- By this, a file of 8 hours and 4 probes takes about an hour and a half to write, one probe at a time.
+- **Inspecting grows with the length**: nwbinspector loads one series' times whole. A file of 8 hours took 0.7 GB.
+- Before this branch the checksums, publishing and correcting held a whole dataset: 3.3 GB for a dataset of 1.5 GB.
+- Moving, correcting and the tape's checks read a stretch at a time too (`tests/nwb/test_big_datasets.py`). A correction copies the
+  whole file to change four texts in it.
+- Each signal file on scratch is read once whole when the file is gathered, to compare its digest.
+
+## Chosen on the way, and what each costs if wrong
+
+- **A SpikeGLX file whose signal failed is a gap** (`why` `failed`, and the words in `reason`) where another file of the same
+  probe has the signal. If wrong: a reader that looks at `state` alone misses that a part is lacking.
+- **Two SpikeGLX files of a probe that were filtered differently, or that overlap in time, give `failed`**, not two series. If
+  wrong: such a probe's signal is not in the file until the filters are one again. Different interpolated channels are no
+  difference: all are named.
+- **`clock_method` is a column more than the plan has.** A probe timed by the file headers may be a third of a second out after
+  eight hours, and a reader must see that. If wrong: one column too many.
+- **The worse holds** where a probe's SpikeGLX files disagree on a label, a clock or an edge. If wrong: a channel good for most of
+  a session is called dead in its file.
+- **`SignalAbsent` is no `ReadRefused`.** If wrong: a program that catches only the second meets the first.
+- **The electrode table is now declared as read** (`covered`) in layout 8. If wrong: a column more is checked in each file read.
+- **The set of frozen files may be 26 MiB, not 25.** The sets of layouts 1 to 7 take 24.3 MiB, and nothing in them may change.
+  The smallest two files that show what layout 8 can say take 1.5 MiB. If wrong: the repository is a megabyte larger. **The next
+  layout needs a decision** on where old sets are kept.
+- `PUPIL_SERIES` is left as it was: its text already differs by tracker.
+
+## Limits
+
+- **Freeing scratch does not ask whether a file has copied its signals.** It waits for the signals to be made, and for the
+  published file as before. A file built after a session was freed waits until the session is restored.
+- **An Intan's signals cannot come yet**: nothing places an Intan's channels on electrodes, so it is `not_placed` or `stimulated`.
+- **Only the writing is in a process of its own.** Gathering, the checksums and inspecting are in the daemon's, and it does
+  nothing else meanwhile. Plan Task 6 is that. What was gathered is in memory twice while the file is written, once in each
+  process: with hours of eye samples, that is the larger part.
+- **No real recording has been through it.** Times and memory are of made noise, for one probe, and no file of 8 hours and 4
+  probes was written whole.
+- The daily listing says nothing of the signals yet (plan Task 5).
