@@ -6,10 +6,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tests.nwb.signal_files import found
+from tests.nwb.signal_files import RATES, found, gaps_fit
 from wl_xsavefile.ephys.signal_file import Damaged, open_signal
 from wl_xsavefile.ephys.signals import BAND_ORDER, LOWPASS_ORDER
-from wl_xsavefile.nwb.signals import GAPS, STATES, Found, cut, filtering_words, join, safe_words
+from wl_xsavefile.nwb.signals import GAPS, GAPS_FIRST, STATES, Found, cut, filtering_words, join, safe_words
 from wl_xsavefile.nwb.trim import BlockSet
 
 ON = [385, 3, 386, 1]  # the electrode of each column, in no order
@@ -89,15 +89,72 @@ def test_a_block_across_two_segments_has_both_and_the_stretch_between_them(tmp_p
     part = join("mua", "P", segments, _blocks((2, 5), (9, 15)), ON)
     assert [(piece.path.name[0], piece.part) for piece in part.pieces] == [
         ("a", slice(2000, 5000)), ("a", slice(9000, 11000)), ("b", slice(0, 3500))]
-    assert part.gaps == ((11.0, 11.5, "between_segments"),) and part.n_samples == 8500
+    assert part.gaps == ((pytest.approx(11.0), 11.5, "between_segments"),) and part.n_samples == 8500
 
 
 def test_what_was_lost_is_listed_inside_the_blocks_alone(tmp_path):
     one = found(tmp_path, "lfp", ON, 1, 10, gaps=[(2, 3), (4, 5), (7, 8)])
     part = join("lfp", "P", [one], _blocks((0, 2.5), (6, 7.5), (9, 12)), ON)
-    assert part.gaps == ((0, 1, "not_recorded"), (2, 2.5, "not_recorded"), (7, 7.5, "not_recorded"),
-                         (10, 12, "not_recorded"))
-    assert {why for _a, _b, why in part.gaps} <= set(GAPS)
+    assert [why for _a, _b, why in part.gaps] == ["not_recorded"] * 4
+    # Three values, 6 ms, before what was lost are left out too.
+    assert [stretch[:2] for stretch in part.gaps] == [pytest.approx(stretch) for stretch in (
+        (0, 1), (1.994, 2.5), (6.994, 7.5), (10, 12))]
+
+
+def test_a_gap_is_all_that_has_no_value(tmp_path):
+    """From a period after the last value to the next one, so also what is left out within `edge_ms` of what was lost."""
+    one = found(tmp_path, "lfp", ON, 0, 10, gaps=[(2, 3), (3.01, 3.5), (6, 6.004)])
+    part = join("lfp", "P", [one], _blocks((1, 9)), ON)
+    # Between the first two nothing is left, so they are one.
+    assert part.gaps == ((pytest.approx(1.994), pytest.approx(3.506), "not_recorded"),
+                         (pytest.approx(5.994), pytest.approx(6.01), "not_recorded"))
+    gaps_fit(_times(part), part.gaps, _blocks((1, 9)), 500)
+    # What was lost outside a block takes values inside it along.
+    part = join("lfp", "P", [one], _blocks((3.501, 5.997), (6.005, 9)), ON)
+    assert part.gaps == ((3.501, pytest.approx(3.506), "not_recorded"), (pytest.approx(5.994), 5.997, "not_recorded"),
+                         (6.005, pytest.approx(6.01), "not_recorded"))
+
+
+@pytest.mark.parametrize(("segments", "why"), [
+    # Lost up to the stop, and from the start on.
+    ([("a", 0, 5, [(4.5, 5)]), ("b", 6, 9, [(6, 6.5)])], "between_segments"),
+    ([("a", 0, 5, [(4.5, 5)]), ("b", 6, 7, "bad"), ("c", 8, 9, [])], "failed"),
+    ([("a", 0, 5, []), ("b", 6, 7, [(6, 7)]), ("c", 8, 9, [])], "between_segments"),
+    ([("a", 0, 5, [(4.5, 5)]), ("b", 20, 21, [])], "between_segments")])
+def test_what_a_gap_of_several_causes_says(tmp_path, segments, why):
+    """The first of `GAPS_FIRST` that is in it: a file that failed is always named, as `partial` promises."""
+    segments = [Found(name, start, stop, problem=what) if isinstance(what, str)
+                else found(tmp_path, "lfp", ON, start, stop, name=name, gaps=what) for name, start, stop, what in segments]
+    part = join("lfp", "P", segments, _blocks((1, 8.5)), ON)
+    assert set(GAPS_FIRST) == set(GAPS)
+    assert [one[2] for one in part.gaps] == [why]
+    gaps_fit(_times(part), part.gaps, _blocks((1, 8.5)), 500)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_a_stretch_without_a_value_meets_a_gap_and_no_value_is_in_one(tmp_path, seed):
+    """Sessions made up at random: files that stop and start again, some failed, with samples lost anywhere in them, at
+    their ends and beside each other, on a clock that drifts, and runs that start and stop anywhere."""
+    rng = np.random.default_rng(seed)
+    kind = ("lfp", "mua")[seed % 2]
+    at, segments = float(rng.uniform(0, 2)), []
+    for name in "abcd"[:rng.integers(1, 5)]:
+        stop = at + float(rng.uniform(0.02, 6))
+        if rng.random() < 0.25:
+            segments.append(Found(name, at, stop, problem="bad"))
+        else:
+            lost, here = [], at if rng.random() < 0.3 else at + float(rng.exponential(0.5))
+            while here < stop:
+                end = min(stop, here + float(rng.choice([0.0005, 0.01, 0.4])))
+                lost.append((here, end))
+                here = end + float(rng.choice([0.002, 0.012, 0.03, 1.5])) * float(rng.uniform(0.5, 1.5))
+            segments.append(found(tmp_path, kind, ON, at, stop, name=name, gaps=lost, ppm=float(rng.uniform(-80, 80))))
+        at = stop + float(rng.choice([0.0005, 0.003, 0.5]))
+    edges = np.sort(rng.uniform(0, at + 1, 2 * rng.integers(1, 5))).tolist()
+    blocks = _blocks(*zip(edges[::2], edges[1::2]))
+    part = join(kind, "P", segments, blocks, ON)
+    if part.has_signal:
+        gaps_fit(_times(part), part.gaps, blocks, RATES[kind])
 
 
 def test_the_largest_step_of_the_segments_is_the_probes(tmp_path):
@@ -135,7 +192,7 @@ def test_the_worse_of_two_clocks_edges_and_labels_is_the_probes(tmp_path):
 
 
 def _absent(part) -> tuple:
-    assert part.state in STATES
+    assert part.state in STATES and not part.has_signal
     assert (part.pieces, part.gaps, part.electrodes, part.labels, part.n_samples) == ((), (), (), {}, 0)
     assert (part.scale_uv, part.rate_hz, part.edge_ms, part.reference) == (None, None, None, "")
     return part.state, part.reason
@@ -149,8 +206,9 @@ def test_blocks_that_hold_no_sample(tmp_path):
 def test_a_segment_without_a_signal_is_a_gap_where_another_has_one(tmp_path):
     bad = Found("b", 6, 9, problem="too short")
     part = join("lfp", "P", [bad, found(tmp_path, "lfp", ON, 0, 5)], _blocks((4, 8)), ON)
-    assert (part.state, part.reason) == ("present", "too short")
-    assert part.gaps == ((5, 6, "between_segments"), (6, 8, "failed"))
+    assert (part.state, part.reason, part.has_signal) == ("partial", "too short", True)
+    # The restart before it is in the same gap.
+    assert part.gaps == ((pytest.approx(5), 8, "failed"),)
 
 
 def test_no_segment_with_a_signal():

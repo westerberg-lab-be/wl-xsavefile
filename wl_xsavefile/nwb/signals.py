@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 from bisect import bisect_left
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -30,9 +30,10 @@ from wl_xsavefile.nwb.probes import group_name
 from wl_xsavefile.nwb.trim import BlockSet
 
 KINDS = ("lfp", "mua")
-#: Why a file has a signal or has none.
+#: Whether a file has a signal, and why it has none. It has one in the first two (`SignalPart.has_signal`).
 STATES = {
-    "present": "the file has it",
+    "present": "the file has it, and no part of it failed",
+    "partial": "the file has it, but one or more of the probe's SpikeGLX files gave none, and reason says why",
     "failed": "it could not be made, and reason says why",
     "no_samples": "the probe recorded nothing inside the file's runs",
     "sites_differ": "the probe's sites changed inside the file's runs, or are not in the file's electrode table",
@@ -45,6 +46,9 @@ GAPS = {
     "between_segments": "SpikeGLX was stopped and started again",
     "failed": "the signal could not be made of this SpikeGLX file, and the reason in neural_signals says why",
 }
+#: What a gap of more than one cause says: the first of these that is in it. A file that failed is always named, since
+#: the state `partial` points to it; and a restart says more than samples lost beside it.
+GAPS_FIRST = ("failed", "between_segments", "not_recorded")
 #: The worst first: what an electrode is called whose label is not the same in every SpikeGLX file.
 _WORST = ("dead", "noise", "out", "good")
 
@@ -78,7 +82,7 @@ class Piece:
 
 @dataclass(frozen=True)
 class SignalPart:
-    """One probe's `kind` in one file. Without `state` "present" there is no more than the `reason`."""
+    """One probe's `kind` in one file. Without a signal (`has_signal`) there is no more than the `reason`."""
 
     kind: str
     probe: str  # its serial
@@ -98,6 +102,11 @@ class SignalPart:
     clock_reason: str = ""
     labels: Mapping[int, tuple[str, bool]] = field(default_factory=dict)
 
+    @property
+    def has_signal(self) -> bool:
+        """Whether the file has it, whole or a part of it."""
+        return self.state in ("present", "partial")
+
 
 def cut(times: Sequence[float], blocks: BlockSet) -> list[slice]:
     """Which of `times`, which only rise, fall inside each block: half-open, as `BlockSet.contains`. A block that holds
@@ -115,20 +124,23 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
     """The probe's signal over `found`, the segments in the order of time, inside `blocks`. `sites` are the electrodes
     that the file's table has of this probe.
 
-    A segment without a signal is a gap where another has one. The columns are in the order of the first segment's."""
+    A segment without a signal is a gap where another has one. The columns are in the order of the first segment's.
+    `gaps` are all the stretches of `blocks` without a value (`_empty`)."""
     from wl_xsavefile.ephys.signal_file import open_signal
 
     found = sorted(found, key=lambda one: one.start_s)
     problems = list(dict.fromkeys(one.problem for one in found if one.problem))
     reason = "; ".join(problems)
-    pieces, used, gaps, abouts, spans = [], [], [], [], []
+    pieces, used, abouts, spans = [], [], [], []
+    held, causes = [], []  # the first and last time of each run of values, and what may have been lost and why
     electrodes: tuple[int, ...] = ()
     for one in found:
         if one.problem:
-            gaps += [(*stretch, "failed") for stretch in blocks.clip(one.start_s, one.stop_s)]
+            causes.append((one.start_s, one.stop_s, "failed"))
             continue
         with open_signal(one.path, one.digest) as signal:
-            gaps += [(*stretch, "not_recorded") for gap in signal.gaps.tolist() for stretch in blocks.clip(*gap)]
+            lost = signal.gaps.tolist()
+            causes += [(*gap, "not_recorded") for gap in lost]
             parts = cut(signal.time_s, blocks)
             if not parts:
                 continue
@@ -138,6 +150,7 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
                 return SignalPart(kind, probe, "sites_differ", "the probe's sites changed inside this file's runs")
             order = tuple(columns.index(electrode) for electrode in electrodes)
             pieces += [Piece(one.path, part, order, float(signal.attrs["scale_uv"])) for part in parts]
+            held += [run for part in parts for run in _runs(signal.time_s, part, lost)]
             spans.append((float(signal.time_s[parts[0].start]), float(signal.time_s[parts[-1].stop - 1])))
             abouts.append(signal.attrs)
             used.append(one)
@@ -154,13 +167,14 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
     rates = {float(about["rate_hz"]) for about in abouts}
     if filters is None or len(rates) > 1:
         return SignalPart(kind, probe, "failed", "its SpikeGLX files were not all filtered alike")
-    gaps += _unrecorded(found, blocks)
+    rate_hz = rates.pop()
+    gaps = _empty(held, causes + _unrecorded(found), blocks, 1 / rate_hz)
     # A probe is as well timed as the worst of its files.
     worst = [about for about in abouts if about["clock_method"] == "header"] or abouts[:1]
     return SignalPart(
-        kind, probe, "present", reason, electrodes, tuple(pieces), tuple(sorted(gaps)),
+        kind, probe, "partial" if problems else "present", reason, electrodes, tuple(pieces), tuple(gaps),
         scale_uv=max(piece.scale_uv for piece in pieces),
-        n_samples=sum(piece.part.stop - piece.part.start for piece in pieces), rate_hz=rates.pop(),
+        n_samples=sum(piece.part.stop - piece.part.start for piece in pieces), rate_hz=rate_hz,
         edge_ms=max(float(about["edge_ms"]) for about in abouts),
         early_ms=max(float(about["early_ms"]) for about in abouts), filters=filters,
         reference=str(abouts[0]["reference"]),
@@ -169,13 +183,51 @@ def join(kind: str, probe: str, found: Iterable[Found], blocks: BlockSet, sites:
         labels=_labels(electrodes, used))
 
 
-def _unrecorded(found: Sequence[Found], blocks: BlockSet) -> list[tuple[float, float, str]]:
-    """The stretches inside `blocks` that no segment covers."""
-    stretches = [(float("-inf"), found[0].start_s, "not_recorded")]
-    stretches += [(before.stop_s, after.start_s, "between_segments") for before, after in zip(found, found[1:])]
-    stretches.append((found[-1].stop_s, float("inf"), "not_recorded"))
-    return [(*stretch, why) for start_s, stop_s, why in stretches if stop_s > start_s
-            for stretch in blocks.clip(start_s, stop_s)]
+def _runs(times: Sequence[float], part: slice, lost: Iterable[Sequence[float]]) -> Iterator[tuple[float, float]]:
+    """The first and the last time of each stretch of `part` with nothing `lost` in it."""
+    first = part.start
+    for start_s, _stop_s in lost:
+        after = bisect_left(times, start_s, lo=first, hi=part.stop)
+        if first < after < part.stop:
+            yield float(times[first]), float(times[after - 1])
+            first = after
+    yield float(times[first]), float(times[part.stop - 1])
+
+
+def _unrecorded(found: Sequence[Found]) -> list[tuple[float, float, str]]:
+    """What no segment covers."""
+    return [(float("-inf"), found[0].start_s, "not_recorded"),
+            *((before.stop_s, after.start_s, "between_segments") for before, after in zip(found, found[1:])),
+            (found[-1].stop_s, float("inf"), "not_recorded")]
+
+
+#: How much longer than its period, as a part of it, the distance of two values is at least where one is missing between
+#: them. A probe's clock is off by far less, and so is what a time loses in rounding.
+_LONGER = 1e-3
+
+
+def _empty(held: Sequence[tuple[float, float]], causes: Sequence[tuple[float, float, str]], blocks: BlockSet,
+           period_s: float) -> list[tuple[float, float, str]]:
+    """The stretches of `blocks` without a value, and why: from a period after the last value to the next one, or to the
+    block's edge where there is none. `held` are the runs of values, in the order of time.
+
+    So it has what was left out within `edge_ms` of samples that were lost too, and what was lost on both sides of too
+    little to keep is one stretch. Of several causes it says the first of `GAPS_FIRST`."""
+    firsts = [first for first, _last in held]
+    starts, stops = (np.array([cause[side] for cause in causes]) for side in (0, 1))
+    whys = np.array([cause[2] for cause in causes])
+    out = []
+    for block_start, block_stop in blocks.intervals:
+        inside = held[bisect_left(firsts, block_start):bisect_left(firsts, block_stop)]
+        # The first value may come up to a period after the block's start, and the last up to one before its stop.
+        begins = [block_start, *(last + period_s for _first, last in inside)]
+        ends = [*(first for first, _last in inside), block_stop]
+        for k, (start_s, stop_s) in enumerate(zip(begins, ends)):
+            if stop_s - start_s > (_LONGER if k else 1 + _LONGER) * period_s:
+                met = set(whys[(starts < stop_s) & (stops > start_s)].tolist())
+                # None is met where what was lost lies outside the block, and only values beside it inside.
+                out.append((start_s, stop_s, next((why for why in GAPS_FIRST if why in met), "not_recorded")))
+    return out
 
 
 def _labels(electrodes: Iterable[int], used: Sequence[Found]) -> dict[int, tuple[str, bool]]:
@@ -223,7 +275,9 @@ _MADE = {
             "band. It is never a count of spikes."),
 }
 _ONSETS = ("The filters run forward and backward, so they delay nothing, and they spread a sudden change backward as well "
-           "as forward: an onset finer than early_ms needs the spikes or the raw data.")
+           "as forward: ripple of more than a hundredth of the step reaches back as far as edge_ms. So early_ms is not the "
+           "limit of an onset: what shows within edge_ms before a change can be the filters' own, and a finer onset needs "
+           "the spikes or the raw data.")
 _EDGES = ("Within edge_ms of where a SpikeGLX file starts or ends, a value is not to be trusted. Beside samples that were "
           "lost, values that near are left out.")
 
@@ -231,13 +285,14 @@ _SIGNAL_COLUMNS = (
     ("group", "The probe's electrode group."),
     ("signal", "lfp or mua."),
     ("state", "Whether the file has it: " + "; ".join(f"{state}: {means}" for state, means in STATES.items()) + "."),
-    ("reason", "Why there is none, in words; or, with state present, why a SpikeGLX file gave none, a gap whose why is "
-               "failed. Empty else."),
+    ("reason", "Why there is none, in words; or, with state partial, why a SpikeGLX file gave none, a gap whose why is "
+               "failed. Always empty with present."),
     ("series", "The path of its ElectricalSeries, or empty."),
     ("sampling_rate_hz", "Samples a second by the probe's own clock; NaN for none. Each sample's time is in the series' "
                          "timestamps, and they jump at a gap."),
     ("edge_ms", _EDGES + " NaN for none."),
-    ("early_ms", "How long before a sudden step a tenth of its height is reached, in ms. " + _ONSETS + " NaN for none."),
+    ("early_ms", "How long before a sudden step a tenth of its height is reached, in ms, and no more than that. " + _ONSETS
+     + " NaN for none."),
     ("filters", "What was done to the recording, in order, as a JSON list of steps. Each has its kind. align: the "
                 "channels, which are sampled one after another, were shifted to one time. highpass, bandpass, lowpass: a "
                 "filter, with its family, the order of one pass, corners_hz, and both_ways (run forward and backward, so "
@@ -256,10 +311,14 @@ _SIGNAL_COLUMNS = (
 _GAP_COLUMNS = (
     ("group", "The probe's electrode group."),
     ("signal", "lfp or mua."),
-    ("start_s", "Where the stretch that is missing starts, in session seconds."),
-    ("stop_s", "Where it stops. Beside samples that were lost, those within the signal's edge_ms of either end are left "
-               "out too."),
-    ("why", "Why it has none: " + "; ".join(f"{why}: {means}" for why, means in GAPS.items()) + "."),
+    ("start_s", "Where the stretch without a value starts, in session seconds: one sampling period after the last value "
+                "before it, or where the file's run starts if there is none in it."),
+    ("stop_s", "The time of the first value after it, or where the run stops if there is none in it. No value is from "
+               "start_s up to stop_s, and every such stretch inside a run that is longer than one sampling period has a "
+               "row. Beside samples that were lost, values are left out too, so the loss itself starts and ends up to "
+               "edge_ms inside the row."),
+    ("why", "Why it has none: " + "; ".join(f"{why}: {means}" for why, means in GAPS.items()) + ". A stretch "
+            "of more than one cause has one row, which says the first of " + ", ".join(GAPS_FIRST) + "."),
 )
 #: Bytes of a series read, scaled and compressed at a time.
 _BUFFER_BYTES = 32 * 1024 * 1024
@@ -305,7 +364,7 @@ class _Joined(GenericDataChunkIterator):
 
 
 def _series(nwb: NWBFile, part: SignalPart, name: str, rows: Mapping[int, int]) -> ElectricalSeries:
-    """The ElectricalSeries of a part that is present. `rows` is each electrode's row in the file's table."""
+    """The ElectricalSeries of a part that has a signal. `rows` is each electrode's row in the file's table."""
     chunk = (min(round(part.rate_hz), part.n_samples), min(_CHUNK_CHANNELS, len(part.electrodes)))
     data, times = _Joined(part, False, chunk), _Joined(part, True, (min(_CHUNK_TIMES, part.n_samples),))
     packed = {"compression": "gzip", "compression_opts": 4, "shuffle": True}
@@ -337,18 +396,18 @@ def add_signals(nwb: NWBFile, probes: Iterable[dict], signals: Iterable[SignalPa
     groups = {probe["serial"]: group_name(probe) for probe in probes}
     signals = list(signals)
     rows: dict[str, dict[int, int]] = {}
-    if any(part.state == "present" for part in signals):
+    if any(part.has_signal for part in signals):
         for row, (group, electrode) in enumerate(zip(nwb.electrodes["group_name"].data,
                                                      nwb.electrodes["electrode"].data, strict=True)):
             rows.setdefault(group, {})[electrode] = row
         module = nwb.create_processing_module(
             name="ecephys", description="Each probe's LFP and MUA, as wl-xsavefile's own filters give them.")
-        if any(part.state == "present" and part.kind == "lfp" for part in signals):
+        if any(part.has_signal and part.kind == "lfp" for part in signals):
             module.add(lfp := LFP(name="LFP"))
     listed, gaps = [], []
     for part in signals:
         group, path = groups[part.probe], ""
-        if part.state == "present":
+        if part.has_signal:
             name = group if part.kind == "lfp" else f"MUA_{group}"
             series = _series(nwb, part, name, rows[group])
             if part.kind == "lfp":
@@ -357,7 +416,7 @@ def add_signals(nwb: NWBFile, probes: Iterable[dict], signals: Iterable[SignalPa
                 module.add(series)
             path = f"/processing/ecephys/{'LFP/' if part.kind == 'lfp' else ''}{name}"
             gaps += [(group, part.kind, float(start_s), float(stop_s), why) for start_s, stop_s, why in part.gaps]
-        there = part.state == "present"
+        there = part.has_signal
         listed.append((
             group, part.kind, part.state, part.reason, path,
             *(float(value) if there else np.nan for value in (part.rate_hz, part.edge_ms, part.early_ms)),
@@ -381,7 +440,7 @@ def absences(probes: Iterable[dict], signals: Iterable[SignalPart]) -> list[str]
     groups = {probe["serial"]: group_name(probe) for probe in probes}
     notes = []
     for part in signals:
-        if part.state == "present" and part.reason:
+        if part.state == "partial":
             notes.append(f"{groups[part.probe]}'s {_NAMES[part.kind]} lacks a part: {part.reason}")
         elif part.state not in ("present", "not_placed"):
             notes.append(f"{groups[part.probe]} has no {_NAMES[part.kind]} in this file: "

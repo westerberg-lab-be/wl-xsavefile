@@ -164,10 +164,11 @@ def test_what_is_said_of_each_signal(path):
 def test_the_gaps_are_listed_by_signal(path):
     rows = [tuple(row.values()) for row in _table(path, "neural_signal_gaps")]
     assert rows == [
-        *(("insertion-1", kind, 11.0, 11.5, "between_segments") for kind in ("lfp", "mua")),
-        *(row for kind in ("lfp", "mua") for row in (
-            ("insertion-2", kind, pytest.approx(3.0, abs=2e-3), pytest.approx(3.5, abs=2e-3), "not_recorded"),
-            ("insertion-2", kind, 11.0, 11.5, "between_segments")))]
+        *(("insertion-1", kind, pytest.approx(11.0, abs=4e-4), 11.5, "between_segments") for kind in ("lfp", "mua")),
+        # What was lost from 3.0 to 3.5 s, and the values within `edge_ms` of it.
+        *(row for kind, early, late in (("lfp", 2.994, 3.506), ("mua", 2.997, 3.503)) for row in (
+            ("insertion-2", kind, pytest.approx(early, abs=1e-3), pytest.approx(late, abs=1e-3), "not_recorded"),
+            ("insertion-2", kind, pytest.approx(11.0, abs=4e-4), 11.5, "between_segments")))]
 
 
 def test_a_time_on_the_second_is_still_a_float(path):
@@ -269,7 +270,7 @@ def test_a_segment_that_failed_is_a_gap_and_a_note(tmp_path):
                 BlockSet(((1.0, 8.0),)), ON["P1"])
     path = write(tmp_path / "a.nwb", PROBES[1:], [part])
     (row,) = _table(path, "neural_signals")
-    assert (row["state"], row["reason"]) == ("present", "too short")
+    assert (row["state"], row["reason"]) == ("partial", "too short")
     assert [row["why"] for row in _table(path, "neural_signal_gaps")] == ["failed"]
     assert absences(PROBES, [part]) == ["insertion-2's LFP lacks a part: too short"]
 

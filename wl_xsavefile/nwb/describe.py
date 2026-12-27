@@ -134,7 +134,7 @@ def describe(data, *, status: str, n_critical: int, checksums: list[dict], built
                 "detectors": sorted({table["name"].rsplit("_", 1)[0] for table in eye["detections"]}),
             },
             "behaviour": {"trials": len(data.trials), "events": len(data.events)},
-            # Whether the file has each probe's, by electrode group (`nwb/signals.py::STATES`).
+            # The state of each probe's, by electrode group (`nwb/signals.py::STATES`).
             "ephys": {kind: {groups[part.probe]: part.state for part in data.signals if part.kind == kind}
                       for kind in KINDS} if data.signals else None,
         },

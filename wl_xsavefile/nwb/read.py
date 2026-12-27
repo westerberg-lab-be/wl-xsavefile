@@ -117,8 +117,12 @@ class Series:
 class SignalInfo:
     """What the file says of one probe's LFP or MUA, without its samples: its row of `neural_signals`, with None for a
     number it has none of. `electrodes` has the electrode table's row of each column, in the columns' order;
-    `lfp_label` and `lfp_interpolated`, or the MUA's, say what was found of it. `gaps` (`start_s`, `stop_s`, `why`) are the
-    stretches inside the file's runs without a sample."""
+    `lfp_label` and `lfp_interpolated`, or the MUA's, say what was found of it. `gaps` (`start_s`, `stop_s`, `why`) are all
+    the stretches inside the file's runs that are longer than one sampling period and have no value: from one period after
+    the last value up to the next one. What was lost starts and ends up to `edge_ms` inside such a row.
+
+    `early_ms` is only where a tenth of a sudden step's height shows. Ripple of more than a hundredth of it reaches back as
+    far as `edge_ms`, so `early_ms` is not the limit of an onset."""
 
     group: str
     signal: str
@@ -136,6 +140,12 @@ class SignalInfo:
     n_samples: int
     gaps: Table
     electrodes: Table
+
+    @property
+    def has_signal(self) -> bool:
+        """Whether the file has samples of it, so that `read_signal` gives them: `state` is `present`, or `partial` where
+        one or more of the probe's SpikeGLX files gave none."""
+        return bool(self.series)
 
 
 @dataclasses.dataclass(frozen=True)

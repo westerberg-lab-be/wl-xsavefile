@@ -26,6 +26,9 @@ ELECTRODES = "/general/extracellular_ephys/electrodes"
 #: Where each kind of signal is, by its electrode group.
 SERIES = {"lfp": "/processing/ecephys/LFP/{group}", "mua": "/processing/ecephys/MUA_{group}"}
 DTYPE, UNIT = "int16", "volts"
+#: The states of a signal the file has, by whether `reason` is empty; and those of one it lacks.
+HELD = {"present": True, "partial": False}
+LACKING = {"failed", "no_samples", "sites_differ", "not_placed", "stimulated"}
 
 TABLES = {
     **v7.TABLES,
@@ -69,7 +72,7 @@ class Branch(v4.Branch):
         """The series at `where`, held to the layout without reading a sample."""
         group = handle.get(where)
         if not isinstance(group, h5py.Group):
-            raise PartMissing(f"{named}: {where} is missing, which {SIGNALS} says is present")
+            raise PartMissing(f"{named}: {where} is missing, which {SIGNALS} says is there")
         data, times, columns = (group.get(name) for name in ("data", "timestamps", "electrodes"))
         if not all(isinstance(part, h5py.Dataset) for part in (data, times, columns)):
             raise PartMissing(f"{named}: {where} lacks its data, its timestamps or its electrodes")
@@ -95,7 +98,8 @@ class Branch(v4.Branch):
             for name in ("sampling_rate_hz", "edge_ms", "early_ms"):
                 said[name] = None if math.isnan(said[name]) else said[name]
             if signal not in SERIES or said["series"] not in ("", SERIES[signal].format(group=group)) or (
-                    (said["state"] == "present") != bool(said["series"])) or (group, signal) in out:
+                    said["state"] not in {*HELD, *LACKING} or (said["state"] in HELD) != bool(said["series"])
+                    or HELD.get(said["state"], not said["reason"]) != (not said["reason"])) or (group, signal) in out:
                 raise PartMissing(f"{named}: {SIGNALS} row {k} ({group}, {signal}, {said['state']}, {said['series']!r}) is none "
                                   f"that layout {self.layout} has")
             n_samples, on = 0, np.empty(0, dtype=np.int64)
@@ -126,7 +130,7 @@ class Branch(v4.Branch):
                 raise SignalAbsent(named, group, signal, "no_probe", "the session recorded no probe")
             raise SignalAbsent(named, group, signal, "unknown_group", "the file's electrode groups are "
                                + ", ".join(dict.fromkeys(name for name, _signal in signals)))
-        if info.state != "present":
+        if not info.has_signal:
             raise SignalAbsent(named, group, signal, info.state, info.reason)
         series = handle[info.series]
         data, stamps = series["data"], series["timestamps"]

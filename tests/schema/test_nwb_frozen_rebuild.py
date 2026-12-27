@@ -101,8 +101,11 @@ def test_the_signals_are_what_was_frozen(rebuilt, case):
     built = rebuilt[case][0].path
     was, now = read_session(frozen), read_session(built)
     assert differences(was, now, {"signals", "signal_gaps", "signal_electrodes"}) == []
-    present = [name for name, info in was.signals.items() if info.state == "present"]
-    assert len(present) == (4 if case == "signals" else 2)
+    present = [name for name, info in was.signals.items() if info.has_signal]
+    assert {name: info.state for name, info in was.signals.items()} == {
+        (group, signal): "present" if case == "signals" else state for group, signal, state in (
+            ("insertion-1", "lfp", "partial"), ("insertion-1", "mua", "present"),
+            ("insertion-2", "lfp", "failed"), ("insertion-2", "mua", "failed"))}
     for group, signal in present:
         old, new = read_signal(frozen, group, signal), read_signal(built, group, signal)
         np.testing.assert_allclose(new.times, old.times, rtol=0, atol=1e-6)

@@ -13,11 +13,12 @@ import h5py
 import numpy as np
 import pytest
 
-from tests.nwb.signal_files import planted_uv
-from tests.nwb.test_signals_written import ON, PEAK_UV, PROBES, SEED, _probe, _signals, write
+from tests.nwb.signal_files import gaps_fit, planted_uv
+from tests.nwb.test_signals_written import BLOCKS, ON, PEAK_UV, PROBES, SEED, _probe, _signals, write
 from wl_xsavefile.nwb.read import (
     KindWrong, LayoutUnknown, PartMissing, ReadRefused, SignalAbsent, read_session, read_signal)
 from wl_xsavefile.nwb.signals import SignalPart
+from wl_xsavefile.nwb.trim import BlockSet
 
 GROUPS = {"insertion-1": "P2", "insertion-2": "P1"}
 FROZEN = Path(__file__).resolve().parents[2] / "docs" / "fixtures" / "nwb"
@@ -71,7 +72,6 @@ def test_channels_come_in_the_order_asked_for(path):
 def test_channels_from_several_chunks_of_the_file(tmp_path):
     from tests.nwb.signal_files import found
     from wl_xsavefile.nwb.signals import join
-    from wl_xsavefile.nwb.trim import BlockSet
 
     on = [(k * 37) % 101 for k in range(101)]
     part = join("lfp", "P", [found(tmp_path, "lfp", on, 0, 130)], BlockSet(((0.25, 128.0),)), on)
@@ -94,15 +94,40 @@ def test_a_channel_that_is_none_is_refused(path, channels):
 
 def test_a_stretch_across_a_gap_says_so(path):
     got = read_signal(path, "insertion-2", "lfp", start_s=2.5, stop_s=4.0)
-    assert np.diff(got.times).max() == pytest.approx(0.5, abs=5e-3)
-    assert got.gaps["why"].tolist() == ["not_recorded"] and got.gaps["start_s"][0] == pytest.approx(3.0, abs=2e-3)
-    assert len(got.times) == pytest.approx(500, abs=2)
+    # Half a second was lost, and three values on either side of it are left out.
+    assert np.diff(got.times).max() == pytest.approx(0.514, abs=1e-3)
+    assert got.gaps["why"].tolist() == ["not_recorded"] and got.gaps["start_s"][0] == pytest.approx(2.994, abs=1e-3)
+    assert got.gaps["stop_s"][0] in got.times and len(got.times) == pytest.approx(494, abs=2)
     np.testing.assert_allclose(got.values, planted_uv(got.times, ON["P1"], SEED["P1", "lfp"], PEAK_UV), atol=0.2)
     # The other signal's gap, and one the stretch does not meet, are not its own.
     assert read_signal(path, "insertion-1", "lfp", start_s=2.5, stop_s=4.0).gaps["why"].tolist() == []
     assert read_signal(path, "insertion-2", "mua").gaps["why"].tolist() == ["not_recorded", "between_segments"]
     assert read_signal(path, "insertion-2", "mua", start_s=11.5, stop_s=12).gaps["why"].tolist() == []
     assert read_signal(path, "insertion-2", "mua", start_s=10, stop_s=11.0).gaps["why"].tolist() == []
+
+
+def test_a_stretch_without_a_value_meets_its_gap(path):
+    """Also where nothing was lost and the values are left out for being too near to what was."""
+    for start, stop in ((2.9955, 2.9995), (3.1, 3.2), (3.5005, 3.5045)):
+        got = read_signal(path, "insertion-2", "lfp", start_s=start, stop_s=stop)
+        assert len(got.times) == 0 and got.gaps["why"].tolist() == ["not_recorded"], start
+    for group, kind in _infos(path):
+        whole = read_signal(path, group, kind)
+        gaps_fit(whole.times, zip(*(whole.gaps[name] for name in ("start_s", "stop_s", "why"))), BLOCKS,
+                 {"lfp": 500, "mua": 1000}[kind])
+
+
+@pytest.mark.parametrize("path", sorted(FROZEN.glob("v8/*/*.nwb")), ids=lambda path: path.parts[-2])
+def test_the_gaps_of_a_frozen_file_are_all_that_has_no_value(path):
+    session = read_session(path)
+    runs = BlockSet.of([{"start_s": start, "end_s": stop} for start, stop in zip(
+        session.runs["start_time"].tolist(), session.runs["stop_time"].tolist())])
+    held = [key for key, info in session.signals.items() if info.has_signal]
+    assert held
+    for group, kind in held:
+        got = read_signal(path, group, kind)
+        gaps_fit(got.times, zip(*(got.gaps[name] for name in ("start_s", "stop_s", "why"))), runs,
+                 session.signals[group, kind].sampling_rate_hz)
 
 
 def test_the_ends_of_a_stretch(path):
@@ -135,6 +160,24 @@ def test_what_the_session_says_of_each_signal(path):
     assert info.electrodes["lfp_interpolated"].tolist() == [False, True, False, False]
     assert "group" not in info.electrodes and info.gaps["why"].tolist() == ["not_recorded", "between_segments"]
     assert infos["insertion-1", "lfp"].gaps["why"].tolist() == ["between_segments"]
+
+
+def test_a_signal_that_lacks_a_part_is_read_as_one_that_does_not(tmp_path):
+    """It says `partial`, why, and where; and what the other SpikeGLX file gave is there."""
+    from tests.nwb.signal_files import found
+    from wl_xsavefile.nwb.signals import Found, join
+
+    on = ON["P2"]
+    whole = join("lfp", "P2", [found(tmp_path, "lfp", on, 0, 5)], BlockSet(((1.0, 4.0),)), on)
+    part = join("mua", "P2", [found(tmp_path, "mua", on, 0, 5), Found("b", 5, 9, problem="too short")],
+                BlockSet(((1.0, 8.0),)), on)
+    path = numbered(write(tmp_path / "a.nwb", PROBES[:1], [whole, part]))
+    infos = _infos(path)
+    assert {signal: (info.state, info.reason, info.has_signal) for (_g, signal), info in infos.items()} == {
+        "lfp": ("present", "", True), "mua": ("partial", "too short", True)}
+    assert infos["insertion-1", "mua"].gaps["why"].tolist() == ["failed"]
+    got = read_signal(path, "insertion-1", "mua")
+    assert got.values.shape == (4000, len(on)) and got.gaps["why"].tolist() == ["failed"]
 
 
 @pytest.fixture(scope="module")
@@ -220,7 +263,17 @@ def _path_of_another(handle):
     handle["processing/wl_xsavefile/neural_signals/series"][0] = "/processing/ecephys/LFP/insertion-2"
 
 
+def _says(state, reason):
+    def change(handle):
+        table = handle["processing/wl_xsavefile/neural_signals"]
+        table["state"][0], table["reason"][0] = state, reason
+
+    return change
+
+
 @pytest.mark.parametrize(("change", "error"), [
+    (_says("present", "too short"), PartMissing), (_says("partial", ""), PartMissing),
+    (_says("failed", "too short"), PartMissing), (_says("whole", ""), PartMissing),
     (_another_probes_rows, PartMissing), (_volts_lost, KindWrong), (_no_series, PartMissing), (_no_table, PartMissing),
     (_path_of_another, PartMissing)])
 def test_a_file_that_contradicts_itself_is_refused(path, tmp_path, change, error):
@@ -258,7 +311,6 @@ def test_a_second_of_an_hour_costs_little(large_folder, monkeypatch):
     n, path = 3_600_000, large_folder / "hour.nwb"
     from tests.nwb.signal_files import found
     from wl_xsavefile.nwb.signals import join
-    from wl_xsavefile.nwb.trim import BlockSet
 
     on = list(range(384))
     part = join("mua", "P", [found(large_folder, "mua", on, 0, 2)], BlockSet(((0.0, 2.0),)), on)

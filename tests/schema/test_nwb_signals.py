@@ -8,6 +8,7 @@ import dataclasses
 import numpy as np
 import pytest
 
+from tests.nwb.signal_files import gaps_fit
 from tests.positions import before_t0, passed, put
 from tests.schema.signal_sessions import BANKS, FIRST, N, OTHER_BANKS, SECOND, landed, on
 from tests.schema.test_nwb_probes import _canonical
@@ -104,6 +105,7 @@ def test_the_samples_are_those_of_the_probes_own_file_inside_the_runs(two):
             taken = np.concatenate([signal.times(piece.part) for piece in part.pieces])
             np.testing.assert_array_equal(taken, signal.times(slice(None))[inside])
         assert part.n_samples == inside.sum() and part.scale_uv == row["scale_uv"]
+        gaps_fit(taken, part.gaps, blocks, part.rate_hz)
 
 
 def test_what_one_probe_missed_is_a_gap_of_both_its_signals_and_not_of_the_others(two):
@@ -113,7 +115,9 @@ def test_what_one_probe_missed_is_a_gap_of_both_its_signals_and_not_of_the_other
             assert part.gaps == ()
         else:
             ((start_s, stop_s, why),) = part.gaps
-            assert (start_s, stop_s) == pytest.approx(SECOND.gap, abs=5e-4) and why == "not_recorded"
+            # And up to `edge_ms`, and one value's distance, on either side.
+            before, after = SECOND.gap[0] - start_s, stop_s - SECOND.gap[1]
+            assert 0 < before < 0.0065 and 0.003 < after < 0.0085 and why == "not_recorded"
 
 
 def test_a_restart_inside_a_run_is_a_gap_between_two_pieces(sessions):
@@ -144,11 +148,10 @@ def test_a_segment_whose_sites_were_never_known_is_a_gap_that_says_so(sessions, 
     second = before.pieces[-1].path.parent.name
     monkeypatch.setattr(ephys, "SegmentConfig", ephys.SegmentConfig & f"segment_id != '{second}'")
     part = _parts(activation)[serials[0], "lfp"]
-    assert part.state == "present" and len({piece.path for piece in part.pieces}) == 1
+    assert part.state == "partial" and len({piece.path for piece in part.pieces}) == 1
     assert part.reason == f"{second}: the probe's sites are not known"
-    # What it missed in the first segment, the restart, and the second segment to the runs' end.
-    assert [why for *_when, why in part.gaps] == ["not_recorded", "between_segments", "failed"]
-    assert part.gaps[2][0] == part.gaps[1][1]
+    # What it missed in the first segment; then the restart and the second segment, to the runs' end.
+    assert [why for *_when, why in part.gaps] == ["not_recorded", "failed"]
 
 
 def test_a_probe_whose_sites_changed_inside_a_run(sessions):
@@ -215,6 +218,32 @@ def test_an_intan_that_stimulated(dj_conn, prefix, tmp_path_factory):
         assert [(part.state, "stimulated" in part.reason) for part in parts] == [("stimulated", True)] * 2
     finally:
         (pipeline.Session & key).delete(prompt=False)
+
+
+def test_an_intans_file_of_the_same_name_is_not_the_probes(sessions):
+    """Names are one system's own. The probe's second file starts inside run 2, so run 1's file knows nothing of its other
+    sites, though the Intan's file of that name began with the session."""
+    from wl_xsavefile.nwb import gather
+    from wl_xsavefile.schema import core
+
+    activation, serials = sessions["banks"]
+    session = {name: activation[name] for name in ("subject", "session_datetime")}
+    first, both = (gather._run_set(activation, session)[:count] for count in (1, 2))
+    stored = gather._stored_montages(session)
+    alone, together = (gather._probes(activation, session, runs, stored) for runs in (first, both))
+    assert "two site maps" not in " ".join(alone[1]) and "two site maps" in " ".join(together[1])
+    second = (core.Segment & session & {"system": "spikeglx"}).to_dicts(order_by="start_s")[-1]
+    assert second["start_s"] > first[0]["end_s"]
+    system = {**(core.AcquisitionSystem & session & {"system": "spikeglx"}).fetch1(), "system": "rhs"}
+    core.AcquisitionSystem.insert1(system)
+    try:
+        # Over run 1 alone, so taken for the probe's it adds the probe's second file to run 1, and takes it from run 2.
+        core.Segment.insert1({**second, "system": "rhs", "start_s": 0.0, "end_s": float(first[0]["end_s"])},
+                             allow_direct_insert=True)
+        assert gather._probes(activation, session, first, stored) == alone
+        assert gather._probes(activation, session, both, stored) == together
+    finally:
+        (core.AcquisitionSystem & session & {"system": "rhs"}).delete(prompt=False)
 
 
 def test_words_that_name_a_person_or_a_folder_do_not_reach_the_file(sessions):

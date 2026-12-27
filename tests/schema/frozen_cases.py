@@ -81,10 +81,12 @@ KINDS = {
     "signals": "a synthetic session of 5 s with two probes that saved eight channels each, on other sites and not in "
                "their order, recorded first the second insertion and then the first (tests/schema/signal_sessions.py): the LFP "
                "and MUA of both. By a person's labels the first probe has a dead channel that its neighbours stand in for "
-               "and one without any in reach, a noisy one and one out of the brain; the second missed 0.2 s. A slow wave "
+               "and one without any in reach, a noisy one and one out of the brain; the second missed 0.2 s. SpikeGLX was "
+               "restarted at 4.6 s for 0.1 s, and its second file is too short to be timed by the sync wave. A slow wave "
                "and a burst are planted at 1.5 s on one channel of each. Canonical over montage 1",
     "signals-failed": "a second canonical over the same session and montage, after a person called every channel of the "
-                      "first probe dead, so that it has neither signal, and says why",
+                      "first probe dead, so that it has neither signal, and those of the second probe's LFP in the second "
+                      "SpikeGLX file, so that its LFP is partial. Each says why",
 }
 
 
@@ -380,7 +382,9 @@ def _signals(daemon_module, prefix, tmp_path_factory, case, spec):
         tmp_path_factory, plans, serials=spec["serials"], ni_ppm=18.0, saved=FEW, subject=spec["subject"],
         session_id=spec["session_id"], session_datetime=_day(spec["session_id"]),
         blocks=[{"task_type": SyntheticTask.RF_MAP, "n_trials": 2, "trial_duration_s": 2.5}],
-        montages=[{"start_s": 0.0, "end_s": 5.0}])
+        montages=[{"start_s": 0.0, "end_s": 5.0}],
+        # Late, so that the first file has the ten edges of the sync wave it takes, and the second has not.
+        spikeglx_restart={"at_s": 4.6, "gap_s": 0.1})
     passed(daemon_module, prefix, key)
     put(key, [{"serial": serial, "insertion_number": number, "inserted_at": before_t0(key)}
               for number, serial in enumerate(serials[::-1], start=1)], prefix=prefix)
@@ -400,9 +404,13 @@ def _signals_failed(daemon_module, prefix, case, key, replaced):
     from tests.schema.test_nwb_probes import _canonical
     from wl_xsavefile.schema import ephys
 
+    dead = {"labels": dict.fromkeys(FEW, "dead")}
     for segment in (ephys.SegmentConfig & key & {"insertion_number": 2}).keys():
         for band in ("ap", "lf"):
-            ephys.choose_preprocessing(segment, band, {"labels": dict.fromkeys(FEW, "dead")})
+            ephys.choose_preprocessing(segment, band, dead)
+    # The other probe's LFP, in the second SpikeGLX file alone.
+    ephys.choose_preprocessing((ephys.SegmentConfig & key & {"insertion_number": 1}).keys(order_by="segment_id")[-1],
+                               "lf", dead)
     passed(daemon_module, prefix, key)
     return _canonical(daemon_module, prefix, key, f"frozen-{case}", [], selection_extra={
         "role": "canonical", "supersedes_activation_id": replaced["activation_id"]})

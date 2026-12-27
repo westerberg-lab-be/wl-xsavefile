@@ -28,7 +28,7 @@ probe without a known insertion.
 | both: `electrodes` | For each column, its row in `/general/extracellular_ephys/electrodes` |
 | both: `filtering` | The filters in words |
 | `/processing/wl_xsavefile/neural_signals` | A row for each probe and kind, whether the file has it or not. No row: the session recorded no probe |
-| `/processing/wl_xsavefile/neural_signal_gaps` | A row for each stretch inside the file's runs without a sample |
+| `/processing/wl_xsavefile/neural_signal_gaps` | A row for each stretch inside the file's runs without a value, longer than one sampling period |
 
 `/processing/ecephys` is there only if the file has a signal.
 
@@ -38,12 +38,12 @@ probe without a known insertion.
 |---|---|---|---|
 | `group` | text | | The electrode group |
 | `signal` | text | | `lfp` or `mua` |
-| `state` | text | | `present`, `failed`, `no_samples`, `sites_differ`, `not_placed`, `stimulated` |
-| `reason` | text | | Why there is none, in words. With `present`: why one SpikeGLX file gave none |
+| `state` | text | | `present`, `partial`, `failed`, `no_samples`, `sites_differ`, `not_placed`, `stimulated` |
+| `reason` | text | | Why there is none, in words. With `partial`: why one or more SpikeGLX files gave none. With `present`: always empty. `no_samples` needs none |
 | `series` | text | | The series' path, or empty |
 | `sampling_rate_hz` | float | Hz | By the probe's own clock: 500 for LFP, 1000 for MUA |
 | `edge_ms` | float | ms | Within this of where a SpikeGLX file starts or ends, a value is there and not to be trusted. Beside lost samples, values that near are left out |
-| `early_ms` | float | ms | How long before a sudden step a tenth of its height shows. An onset finer than that needs the spikes or the raw data |
+| `early_ms` | float | ms | How long before a sudden step a tenth of its height shows, and no more than that: 1.13 for LFP, 0.74 for MUA. **It is not the limit of an onset.** Ripple of more than a hundredth of the step reaches back as far as `edge_ms`: 6.03 ms for LFP, 3.10 ms for MUA. A finer onset needs the spikes or the raw data |
 | `filters` | JSON text | | A list of steps in order, below |
 | `reference` | text | | `global_cmr` (the median over the probe's usable channels was taken from each) or `none` |
 | `clock` | text | | `session` |
@@ -54,7 +54,8 @@ A number is NaN and a text empty where there is no signal. The states:
 
 | `state` | |
 |---|---|
-| `present` | The file has it |
+| `present` | The file has it, and nothing of it failed. Lost samples alone leave it `present` |
+| `partial` | The file has it, but one or more of the probe's SpikeGLX files gave none: a gap whose `why` is `failed` |
 | `failed` | It could not be made |
 | `no_samples` | The probe recorded nothing inside the file's runs |
 | `sites_differ` | The probe's sites changed inside the file's runs, or are not in the file's electrode table |
@@ -74,7 +75,16 @@ A step of `filters` has a `kind`, and:
 
 They are the words of the signal files on scratch (`ephys/chain.py::steps`, `ephys/signals.py::steps`).
 
-**`neural_signal_gaps`:** `group`, `signal`, `start_s`, `stop_s` (float, session seconds) and `why`:
+**`neural_signal_gaps`:** `group`, `signal`, `start_s`, `stop_s` (float, session seconds) and `why`. A row is the whole
+stretch without a value, from `start_s` up to but not including `stop_s`:
+
+- `start_s` is one sampling period after the last value before it, and `stop_s` the time of the first value after it. Where a
+  run has no value on one side, the row reaches the run's edge.
+- Any stretch inside a run that is longer than one sampling period and has no value meets a row, and no value is in a row.
+- Beside samples that were lost, values within `edge_ms` are left out too. So the loss itself starts and ends up to `edge_ms`
+  inside its row.
+- What has no value between it is one row. Of several causes, `why` is the first of `failed`, `between_segments`,
+  `not_recorded` that is in it.
 
 | `why` | |
 |---|---|
@@ -94,6 +104,7 @@ signal is its neighbours').
     session = read_session(path)
     session.signals_state                       # "listed", "no_probe", or "older_layout" for layouts 1 to 7
     info = session.signals["insertion-1", "lfp"]
+    info.has_signal                             # whether read_signal gives anything: present or partial
     info.state, info.reason, info.n_samples     # and every column above; a number that is not there is None
     info.electrodes["lfp_label"]                # the electrode table's row of each column, in the columns' order
     info.gaps["start_s"]
@@ -104,7 +115,9 @@ signal is its neighbours').
 - **The reader gives microvolts.** The file itself, read by pynwb, gives volts.
 - `channels` are column numbers from 0, the positions in `info.electrodes`, not the probe's site numbers. They come back in the
   order asked for.
-- The stretch is `start_s` up to but not including `stop_s`. One without a sample is empty, not an error.
+- The stretch is `start_s` up to but not including `stop_s`. One without a sample is empty, not an error, and `got.gaps` says
+  why.
+- **`has_signal` is the question to ask**, not a comparison of `state` with words. A `partial` signal is read as any other.
 - **`SignalAbsent`** has `state` and `reason`: a state of the table, or `older_layout`, `no_probe` or `unknown_group`. It is no
   `ReadRefused`, since nothing is wrong with the file.
 - The frozen files are `docs/fixtures/nwb/v8/signals` and `signals-failed`. `expected.json` has a digest of every signal's samples.
@@ -148,7 +161,13 @@ One hour of one probe's MUA, 384 channels of noise: 2.8 GB of numbers, 1.6 GB as
 ## Chosen on the way, and what each costs if wrong
 
 - **A SpikeGLX file whose signal failed is a gap** (`why` `failed`, and the words in `reason`) where another file of the same
-  probe has the signal. If wrong: a reader that looks at `state` alone misses that a part is lacking.
+  probe has the signal, and its `state` is `partial`. If wrong: a reader that compares `state` with `present` instead of asking
+  `has_signal` leaves out a signal that is there.
+- **A gap of several causes says one of them**, the first of `failed`, `between_segments`, `not_recorded`. A file that failed has
+  to be named, since `partial` points to it; and a restart says more than the samples lost beside it. If wrong: a restart beside
+  a failed file, or samples lost beside a restart, show in no row. The raw files still have both.
+- **A distance between two values is a gap from a thousandth over the sampling period on.** Probe clocks are off by far less. If
+  wrong: a stretch of a few microseconds has a row, or has none.
 - **Two SpikeGLX files of a probe that were filtered differently, or that overlap in time, give `failed`**, not two series. If
   wrong: such a probe's signal is not in the file until the filters are one again. Different interpolated channels are no
   difference: all are named.

@@ -41,8 +41,8 @@ files through `wl_xsavefile/nwb/read.py`, not by path.
 
 | case | what it is |
 |---|---|
-| `signals` | a synthetic session with two probes of eight saved channels each, whose columns, site numbers and insertions are in different orders: each probe's LFP and MUA. The first probe (`insertion-2`) has a dead channel that its neighbours stand in for (`lfp_interpolated`), one that none is in reach of, a noisy one and one out of the brain; the second (`insertion-1`) missed 0.2 s, a row of `neural_signal_gaps` |
-| `signals-failed` | the same session built again after every channel of `insertion-2` was called dead: its two signals are `failed`, with a reason, and `insertion-1`'s are as before. It supersedes the first |
+| `signals` | a synthetic session with two probes of eight saved channels each, whose columns, site numbers and insertions are in different orders: each probe's LFP and MUA. The first probe (`insertion-2`) has a dead channel that its neighbours stand in for (`lfp_interpolated`), one that none is in reach of, a noisy one and one out of the brain; the second (`insertion-1`) missed 0.2 s. SpikeGLX was restarted at 4.6 s for 0.1 s. Both are rows of `neural_signal_gaps` |
+| `signals-failed` | the same session built again after every channel of `insertion-2` was called dead: its two signals are `failed`, with a reason. So were those of `insertion-1`'s LFP in the second SpikeGLX file: that signal is `partial`, with a reason and a gap whose `why` is `failed`. Its MUA is as before. It supersedes the first |
 
 `expected.json` has `samples` here: each signal's shape, and a digest of its times (float64) and values (float32, in
 µV) as `read_signal` returns them, little-endian.

@@ -2085,11 +2085,11 @@
     },
     "state": {
      "kind": "str",
-     "means": "Whether the file has it: present: the file has it; failed: it could not be made, and reason says why; no_samples: the probe recorded nothing inside the file's runs; sites_differ: the probe's sites changed inside the file's runs, or are not in the file's electrode table; not_placed: no insertion of the probe is known, so its channels were never looked at; stimulated: the probe stimulated, and the artifacts are not removed yet."
+     "means": "Whether the file has it: present: the file has it, and no part of it failed; partial: the file has it, but one or more of the probe's SpikeGLX files gave none, and reason says why; failed: it could not be made, and reason says why; no_samples: the probe recorded nothing inside the file's runs; sites_differ: the probe's sites changed inside the file's runs, or are not in the file's electrode table; not_placed: no insertion of the probe is known, so its channels were never looked at; stimulated: the probe stimulated, and the artifacts are not removed yet."
     },
     "reason": {
      "kind": "str",
-     "means": "Why there is none, in words; or, with state present, why a SpikeGLX file gave none, a gap whose why is failed. Empty else."
+     "means": "Why there is none, in words; or, with state partial, why a SpikeGLX file gave none, a gap whose why is failed. Always empty with present."
     },
     "series": {
      "kind": "str",
@@ -2105,7 +2105,7 @@
     },
     "early_ms": {
      "kind": "float",
-     "means": "How long before a sudden step a tenth of its height is reached, in ms. The filters run forward and backward, so they delay nothing, and they spread a sudden change backward as well as forward: an onset finer than early_ms needs the spikes or the raw data. NaN for none."
+     "means": "How long before a sudden step a tenth of its height is reached, in ms, and no more than that. The filters run forward and backward, so they delay nothing, and they spread a sudden change backward as well as forward: ripple of more than a hundredth of the step reaches back as far as edge_ms. So early_ms is not the limit of an onset: what shows within edge_ms before a change can be the filters' own, and a finer onset needs the spikes or the raw data. NaN for none."
     },
     "filters": {
      "kind": "json",
@@ -2144,15 +2144,15 @@
     },
     "start_s": {
      "kind": "float",
-     "means": "Where the stretch that is missing starts, in session seconds."
+     "means": "Where the stretch without a value starts, in session seconds: one sampling period after the last value before it, or where the file's run starts if there is none in it."
     },
     "stop_s": {
      "kind": "float",
-     "means": "Where it stops. Beside samples that were lost, those within the signal's edge_ms of either end are left out too."
+     "means": "The time of the first value after it, or where the run stops if there is none in it. No value is from start_s up to stop_s, and every such stretch inside a run that is longer than one sampling period has a row. Beside samples that were lost, values are left out too, so the loss itself starts and ends up to edge_ms inside the row."
     },
     "why": {
      "kind": "str",
-     "means": "Why it has none: not_recorded: the probe's samples were lost, or it was not recording yet, or no longer; between_segments: SpikeGLX was stopped and started again; failed: the signal could not be made of this SpikeGLX file, and the reason in neural_signals says why."
+     "means": "Why it has none: not_recorded: the probe's samples were lost, or it was not recording yet, or no longer; between_segments: SpikeGLX was stopped and started again; failed: the signal could not be made of this SpikeGLX file, and the reason in neural_signals says why. A stretch of more than one cause has one row, which says the first of failed, between_segments, not_recorded."
     }
    },
    "optional": {}
@@ -2237,7 +2237,7 @@
     }
    },
    "means": "A probe's local field potential, under its electrode group's name. int16, volts by its conversion attribute, one column per electrode and one timestamp per sample in session seconds; the timestamps jump at a gap.",
-   "when": "only when the probe's row of neural_signals says present"
+   "when": "only when the probe's row of neural_signals says present or partial"
   },
   "/processing/ecephys/MUA_{group}": {
    "kind": "series",
@@ -2255,7 +2255,7 @@
     }
    },
    "means": "A probe's multi-unit activity, an envelope and never a count of spikes. int16, volts by its conversion attribute, one column per electrode and one timestamp per sample in session seconds; the timestamps jump at a gap.",
-   "when": "only when the probe's row of neural_signals says present"
+   "when": "only when the probe's row of neural_signals says present or partial"
   }
  }
 }

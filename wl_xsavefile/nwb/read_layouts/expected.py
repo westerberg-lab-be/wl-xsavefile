@@ -67,10 +67,10 @@ def _said(info) -> dict:
 
 
 def samples(session, read) -> dict[str, dict]:
-    """Each present signal's samples, in one digest apiece: `read(group, signal)` is `read.read_signal`'s answer."""
+    """The samples of each signal the file has, in one digest apiece: `read(group, signal)` is `read.read_signal`'s answer."""
     out = {}
     for (group, signal), info in sorted(session.signals.items()):
-        if info.state == "present":
+        if info.has_signal:
             got = read(group, signal)
             out[f"{group}/{signal}"] = {"shape": list(got.values.shape), "times": _bytes(got.times),
                                         "microvolts": _bytes(got.values)}
