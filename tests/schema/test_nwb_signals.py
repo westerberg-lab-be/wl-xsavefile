@@ -146,7 +146,9 @@ def test_a_segment_whose_sites_were_never_known_is_a_gap_that_says_so(sessions, 
     part = _parts(activation)[serials[0], "lfp"]
     assert part.state == "present" and len({piece.path for piece in part.pieces}) == 1
     assert part.reason == f"{second}: the probe's sites are not known"
-    assert [why for *_when, why in part.gaps] == ["between_segments", "failed"]
+    # What it missed in the first segment, the restart, and the second segment to the runs' end.
+    assert [why for *_when, why in part.gaps] == ["not_recorded", "between_segments", "failed"]
+    assert part.gaps[2][0] == part.gaps[1][1]
 
 
 def test_a_probe_whose_sites_changed_inside_a_run(sessions):
