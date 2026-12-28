@@ -51,6 +51,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from wl_xsavefile import progress
 from wl_xsavefile.archive.scratch import Refused
 from wl_xsavefile.contracts.paths import DONE_MARKER_FILENAME as _DONE, XCON_DIRNAME as _XCON
 from wl_xsavefile.schema import DEFAULT_PREFIX
@@ -658,7 +659,7 @@ def archive_leftovers(kiosk_dir: Path, nas_root: Path, host: str, share: str, *,
     staged = work / "files" / kiosk_session
     for relative in files:
         (staged / relative).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(kiosk_dir / relative, staged / relative)
+        progress.copy(kiosk_dir / relative, staged / relative)
     result = write_store(staged, work / "store")
     verdicts = verify_against(result.path, expected)
     all_matched = all(verdict.matched for verdict in verdicts)
@@ -667,7 +668,7 @@ def archive_leftovers(kiosk_dir: Path, nas_root: Path, host: str, share: str, *,
     if published.exists():
         shutil.rmtree(published)  # no row names it (checked above): what is there was never recorded
     published.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(result.path, published)
+    shutil.copytree(result.path, published, copy_function=progress.copy)
     share_differs = manifest_digest(published) != result.manifest_digest
     if not all_matched or share_differs:
         mismatched = sorted(verdict.relative_path for verdict in verdicts if not verdict.matched)
@@ -701,10 +702,12 @@ def archive_due_leftovers(nas_root: Path, host: str, share: str, *,
     were made and an error line for each that failed; one never stops the
     others. A folder not yet due is passed over without a line: the daily
     report says what keeps it."""
+    from wl_xsavefile.running import at
     from wl_xsavefile.schema import archive
 
     made, errors = 0, []
     for kiosk_dir in kiosk_dirs_on_record(prefix=prefix):
+        at("archive", str(kiosk_dir))
         try:
             if len(archive.KioskLeftoverArtifact & {"kiosk_dir": str(kiosk_dir)}):
                 continue

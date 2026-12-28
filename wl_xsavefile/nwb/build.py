@@ -3,23 +3,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
+from collections.abc import Iterator
 from pathlib import Path
 
+from wl_xsavefile.archive.in_use import reading
+from wl_xsavefile.nwb.assemble import write_file
 from wl_xsavefile.nwb.checksums import dataset_checksums
 from wl_xsavefile.nwb.describe import describe
-from wl_xsavefile.nwb.eye import add_eye_series, add_eye_tables, add_xeyes_tables
-from wl_xsavefile.nwb.eye_events import add_agreement, add_detections, add_sources
 from wl_xsavefile.nwb.gather import Refused, gather, readiness
-from wl_xsavefile.nwb.identity import add_file_identity, identity_row
-from wl_xsavefile.nwb.intervals import add_blocks, add_conditions, add_runs, add_task_events, add_trials
-from wl_xsavefile.nwb.probes import add_probes
-from wl_xsavefile.nwb.rig_record import add_rig_record, add_rig_tables
-from wl_xsavefile.nwb.session import new_file
-from wl_xsavefile.nwb.timebase import add_timebase
+from wl_xsavefile.nwb.signals import KINDS
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
-from wl_xsavefile.nwb.write import write_atomically
+from wl_xsavefile.nwb.write import clear_partials
+from wl_xsavefile.running import at
 
 
 @dataclasses.dataclass
@@ -58,45 +56,38 @@ def _recorded_for_another(activation_key: dict, path: Path) -> dict | None:
     return None
 
 
+@contextlib.contextmanager
+def _held(session_key: dict) -> Iterator[None]:
+    """Its session's folder on scratch, so that nobody frees it or its signals meanwhile (`archive/in_use.py`). One that
+    is not there is not held: `gather` says what is missing."""
+    from wl_xsavefile.schema import ingest
+
+    with contextlib.ExitStack() as held:
+        for folder in (ingest.Ingestion & {k: session_key[k] for k in ("subject", "session_datetime")}
+                       ).to_arrays("session_dir"):
+            if Path(folder).is_dir():
+                held.enter_context(reading(Path(folder)))
+        yield
+
+
 def build(activation_key: dict, nwb_root: Path) -> BuildResult:
     """Gather, write atomically, checksum and inspect one activation's file.
-    A refusal writes nothing."""
-    try:
-        data = gather(activation_key)
-    except Refused as refusal:
-        return BuildResult(status="refused", reason=str(refusal))
-    nwb = new_file(data.session)
-    add_runs(nwb, data.runs, data.systems)
-    add_blocks(nwb, data.blocks)
-    add_trials(nwb, data.trials, data.systems)
-    add_conditions(nwb, data.conditions)
-    add_task_events(nwb, data.events)
-    add_file_identity(nwb, identity_row(data))
-    add_timebase(nwb, **data.timebase)
-    add_probes(nwb, data.probes)
-    if data.rig_record is not None:
-        add_rig_record(nwb, data.rig_record)
-    add_rig_tables(nwb, data.rig_tables)
-    if data.eye is not None:
-        xeyes = data.eye.get("xeyes")
-        add_eye_series(nwb, data.eye["times"], data.eye["gaze"], data.eye["pupil"], data.eye["system"],
-                       coarse=None if xeyes is None else xeyes["coarse"])
-        add_eye_tables(nwb, data.eye["calibration"], data.eye["validity"], data.eye["repairs"])
-        if xeyes is not None:
-            add_xeyes_tables(nwb, data.eye["times"], xeyes["marks"], xeyes["calibration_coarse"],
-                             xeyes["validity_coarse"], xeyes["pieces"])
-        add_detections(nwb, data.eye["detections"])
-        add_sources(nwb, data.eye["sources"])
-        add_agreement(nwb, data.eye["agreement"])
-    path = nwb_path(nwb_root, data.session["subject"]["subject_id"], data.session["session_id"],
-                    data.session["identifier"])
-    other = _recorded_for_another(activation_key, path)
-    if other is not None:
-        # Never replace another activation's recorded file (the final
-        # review's C1, second line): one subject's two rigs can number the
-        # same day's sessions alike.
-        return BuildResult(status="refused", reason=f"{path} is already recorded for {other}")
-    write_atomically(nwb, path)
+    A refusal writes nothing. Raises `archive.in_use.InUse` where the session
+    is being freed."""
+    with _held(activation_key):
+        try:
+            data = gather(activation_key)
+        except Refused as refusal:
+            return BuildResult(status="refused", reason=str(refusal))
+        path = nwb_path(nwb_root, data.session["subject"]["subject_id"], data.session["session_id"],
+                        data.session["identifier"])
+        other = _recorded_for_another(activation_key, path)
+        if other is not None:
+            # Never replace another activation's recorded file (the final
+            # review's C1, second line): one subject's two rigs can number the
+            # same day's sessions alike.
+            return BuildResult(status="refused", reason=f"{path} is already recorded for {other}")
+        write_file(data, path)
     findings = inspect_file(path)
     status = "invalid" if n_critical(findings) else "written"
     checksums = dataset_checksums(path)
@@ -263,6 +254,32 @@ def discard_tier_d(session_key: dict) -> int:
     return len(keys)
 
 
+def damaged_signals() -> list[tuple[dict, str]]:
+    """Each LFP and MUA whose file is not the one that was written, or is gone, while a data file that needs it is still to
+    be built, and what is wrong with it: `ephys.Signal`'s row. Every pass fails there until the signal is made again.
+
+    Each such signal file is read whole. After a pass, a file is only still to be built if something is wrong with it, so
+    they are few."""
+    from wl_xsavefile.ephys.signal_file import Damaged
+    from wl_xsavefile.schema import ephys, request
+    from wl_xsavefile.schema import nwb as nwb_schema
+
+    sessions = {(key["subject"], key["session_datetime"]) for key in (request.Activation - nwb_schema.NwbFile.proj()).keys()
+                if not request.is_superseded(key) and request.retired_by(key) is None and readiness(key) is None}
+    out = []
+    for subject, session_datetime in sorted(sessions):
+        for config in (ephys.SegmentConfig & {"subject": subject, "session_datetime": session_datetime}).keys(
+                order_by=("insertion_number", "segment_id")):
+            for kind in KINDS:
+                held = ephys.held_signal(config, kind)
+                for row in (ephys.Signal & held & "problem = ''").to_dicts() if held else ():
+                    try:
+                        ephys.open_signal(row).close()
+                    except (OSError, Damaged) as fault:
+                        out.append((row, "its file is gone" if isinstance(fault, FileNotFoundError) else str(fault)))
+    return out
+
+
 def run_stage(nwb_root: Path, freed: list[dict] | None = None) -> tuple[int, list[str]]:
     """The daemon's `_nwb_stage`: every activation without an `NwbFile` row,
     skipping freed sessions, superseded activations (a replacement arrived
@@ -278,7 +295,7 @@ def run_stage(nwb_root: Path, freed: list[dict] | None = None) -> tuple[int, lis
     from wl_xsavefile.schema import request
 
     freed = freed or []
-    recorded, errors = 0, []
+    recorded, errors = 0, clear_partials(nwb_root)
     try:
         note_superseded()
     except Exception as exc:  # the builds below must still run
@@ -310,6 +327,7 @@ def run_stage(nwb_root: Path, freed: list[dict] | None = None) -> tuple[int, lis
                 errors.append(f"NwbFile {key}: its session's scratch was reclaimed; rehydrate it "
                               "(wlxsf rehydrate) to build this activation")
             continue
+        at("NWB files", key)
         try:
             if request.is_superseded(key) or request.retired_by(key) is not None or readiness(key) is not None:
                 continue

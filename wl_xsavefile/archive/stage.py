@@ -15,6 +15,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from wl_xsavefile import progress
 from wl_xsavefile.archive.store import StoreResult, manifest_digest, write_store
 from wl_xsavefile.archive.verify import FileVerdict, verify_store
 
@@ -154,7 +155,7 @@ def archive_session(
     if published.exists():
         shutil.rmtree(published)
     published.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(result.path, published)
+    shutil.copytree(result.path, published, copy_function=progress.copy)
 
     # Confirm the copy: cheaper than re-verifying, and it catches the failure
     # publishing can introduce that verification cannot see -- transfer

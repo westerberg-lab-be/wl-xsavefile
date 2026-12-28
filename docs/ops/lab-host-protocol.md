@@ -176,6 +176,8 @@ bypasses (`tests/responder/test_health.py::test_build_health_does_not_write`).
     {"key": "ingested_24h",      "label": "Ingested (24 h)",   "value": "3",                     "featured": true},
     {"key": "quarantined_7d",    "label": "Quarantined (7 d)", "value": "0",                     "featured": false},
     {"key": "stalled_transfers", "label": "Stalled transfers", "value": "0",                     "featured": false},
+    {"key": "daemon_rest",       "label": "Processing",        "value": "last pass ended 4 min ago", "featured": false},
+    {"key": "daemon_signals",    "label": "Processing of the neural signals", "value": "at Signal for 40 min", "featured": false},
     {"key": "stuck_jobs",        "label": "Stuck jobs",        "value": "0 stale reservation(s)","featured": false},
     {"key": "disk_headroom",     "label": "Disk headroom",     "value": "4210 GiB free (ok)",    "featured": false}
   ],
@@ -198,7 +200,7 @@ rejects anything else. This host emits **three** of the four:
 | Verdict | When this host emits it |
 |---|---|
 | `ok` | The database is reachable and nothing needs a human. |
-| `degraded` | Reachable, but something needs a human: a storage-root scan fault, an unmeasurable disk, stuck jobs, quarantined sessions, stalled transfers, or scratch below the floor. |
+| `degraded` | Reachable, but something needs a human: a storage-root scan fault, an unmeasurable disk, a part of the daemon that has stopped, stuck jobs, quarantined sessions, stalled transfers, or scratch below the floor. |
 | `down` | The database is unreachable. Nothing else could be computed. |
 | `unknown` | **Never emitted by this host.** |
 
@@ -226,6 +228,8 @@ Emitted in this order, always, except where noted:
 | `quarantined_7d` | `Quarantined (7 d)` | count of sessions quarantined in the last 7 days |
 | `stalled_transfers` | `Stalled transfers` | count of sessions incomplete and quiet for ≥ 2 h |
 | `walk_fault` | `Storage root scan` | **present only when the storage root could not be fully listed**: `root not fully scanned — <error>` |
+| `daemon_rest` | `Processing` | how the daemon's part that does everything but the next is getting on: `last pass ended <time> ago`, `at <step> for <time>`, or a fault: `has never run`, `no sign of life for <time>`, `at <step> and no further for <time>`, `no pass has come to its end for <time>`, `its last sign of life is <time> in the future: a clock is wrong` (limits: [`daemon.md`](daemon.md)) |
+| `daemon_signals` | `Processing of the neural signals` | the same of the part that makes the LFP and the MUA, which may be at one step for hours |
 | `stuck_jobs` | `Stuck jobs` | `<n> stale reservation(s)`, or `not checked (no schema activated in this process)` |
 | `disk_headroom` | `Disk headroom` | `<n> GiB free (ok)` / `<n> GiB free (LOW)`, or `not measured — <error>` |
 
@@ -254,11 +258,12 @@ order decides, highest first:
 
 1. `walk_fault` — the storage root could not be listed at all
 2. `disk_headroom`, because the disk **could not be measured** (not because it read low)
-3. `stuck_jobs`
-4. `quarantined_7d`
-5. `stalled_transfers`
-6. `disk_headroom`, because the disk measured **below the floor**
-7. `ingested_24h` — the `ok` fallback
+3. `daemon_rest`, then `daemon_signals`, when that part has stopped or is stuck
+4. `stuck_jobs`
+5. `quarantined_7d`
+6. `stalled_transfers`
+7. `disk_headroom`, because the disk measured **below the floor**
+8. `ingested_24h` — the `ok` fallback
 
 The ordering is this host's own call; Plan 10 does not rank them and neither does the
 responder design's §5.1. It separates **events** from the one **level**. A low disk can

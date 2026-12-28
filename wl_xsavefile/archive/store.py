@@ -23,6 +23,7 @@ import zarr
 
 from wl_xsavefile.archive.layout import SAMPLE_DTYPE, bulk_streams
 from wl_xsavefile.contracts.done import blake3_file
+from wl_xsavefile.progress import moved
 
 ARRAY_GROUP = "streams"
 VERBATIM_GROUP = "verbatim"
@@ -156,6 +157,7 @@ def _write_stream(arrays, stream, compressor) -> None:
             block = buffer[: min(rows, stream.n_samples - start)]
             _read_exactly(handle, memoryview(block).cast("B"), stream.path)
             array[start : start + len(block)] = block
+            moved()
         _refuse_growth(handle, stream.path)
 
 
@@ -175,6 +177,7 @@ def _write_verbatim(verbatim, path: Path, relative: str, compressor) -> None:
             block = buffer[: min(step, size - start)]
             _read_exactly(handle, memoryview(block), path)
             array[start : start + len(block)] = block
+            moved()
         _refuse_growth(handle, path)
 
 

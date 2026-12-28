@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from wl_xsavefile.contracts.kiosk import KIOSK_DIRNAME
 from wl_xsavefile.contracts.paths import SYSTEMS, XCON_DIRNAME
+from wl_xsavefile.progress import moved
 
 DONE_SCHEMA_VERSION = 1
 
@@ -114,4 +115,5 @@ def blake3_file(path: Path, chunk_bytes: int = 4 * 1024 * 1024) -> str:
     with path.open("rb") as handle:
         while chunk := handle.read(chunk_bytes):
             digest.update(chunk)
+            moved()
     return digest.hexdigest()

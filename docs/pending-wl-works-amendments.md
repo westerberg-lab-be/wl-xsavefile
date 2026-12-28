@@ -7,6 +7,28 @@ batches are closed; their records are kept below, because
 
 ---
 
+# OPEN — whether each probe's LFP and MUA are made
+
+**Added by the neural signals' data file (2026-12-27)**, handoff
+[`handoffs/2026-12-27-data-file-signals.md`](handoffs/2026-12-27-data-file-signals.md), which has an example of each value.
+**Ships at that merge**, not before.
+
+- **`session_listing.json` gains two keys and loses none:** `lfp` and `mua` of each probe in `segments[].probes[]`. Each is
+  `present`, `failed`, `not_placed`, `stimulated`, `waiting` or null, and never the reason. Null: the session's scratch copy was
+  freed, and what a data file has, it says itself.
+- **A session is listed again** when one of them changes: once more or twice after its positions arrive.
+- **An NWB file is at layout 8:** each probe's LFP and MUA, or why there is none. `GET /nwb`'s description has each signal's
+  state under `data_types.ephys`: the words of the file, which are `present`, `partial`, `failed`, `no_samples`,
+  `sites_differ`, `not_placed` and `stimulated`.
+- **A file has a signal only of the runs in which the probe was at that insertion.** A run inside which a probe was put in, moved
+  or taken out, by the times you hold, is left out, as the sorting leaves it out. Correcting the time and asking for the file
+  again brings it back.
+- **A signal that failed and is made later doesn't reach a file already written.** `GET /sessions` then says `present` where that
+  file's description says `failed` or `partial`. The remedy is a replacement, a canonical request
+  with `selection.supersedes_activation_id`; without that, a new request gives the old file's activation back.
+
+---
+
 # OPEN — the commits of a behavior result are named by the repositories' new names
 
 **Added by wl-xeval's rename to wl-xgameover (2026-12-25). Ships at that merge**, not before.

@@ -173,7 +173,8 @@ def auto_reclaim(nas_root: Path, *, prefix: str = DEFAULT_PREFIX, now: datetime.
     `nas_root` is the share root a person gives `wlxsf reclaim`: the artifact's
     recorded path already starts with its subject (the final review's C1)."""
     from wl_xsavefile.archive import stage
-    from wl_xsavefile.archive.scratch import Refused, free_session, recorded_session_dir
+    from wl_xsavefile.archive.scratch import Refused, StillRead, free_session, recorded_session_dir
+    from wl_xsavefile.running import at
 
     unreachable = stage.share_unreachable(nas_root)
     if unreachable is not None:
@@ -183,10 +184,14 @@ def auto_reclaim(nas_root: Path, *, prefix: str = DEFAULT_PREFIX, now: datetime.
     for key in eligible(now, prefix=prefix, limit=None):
         if len(freed) >= limit:
             break
+        at("freeing", key)
         where = f"auto-reclaim {key['subject']} {key['session_datetime']}"
         try:
             session_dir = Path(recorded_session_dir(key, prefix=prefix))
             bytes_freed = free_session(session_dir, key, nas_root, prefix=prefix, freed_by="daemon")
+        except StillRead as error:
+            # No refusal of the session's, so the next pass asks again rather than after a grace.
+            errors.append(f"{where}: {error}")
         except Refused as error:
             errors.append(f"{where}: refused: {error}")
             try:
@@ -222,9 +227,11 @@ def free_kiosk_folders(nas_root: Path, *, prefix: str = DEFAULT_PREFIX) -> tuple
     a second copy of what its archived copies hold."""
     from wl_xsavefile.archive.kiosk import Blocked, free_kiosk, kiosk_dirs_on_record
     from wl_xsavefile.archive.scratch import Refused
+    from wl_xsavefile.running import at
 
     freed, errors = [], []
     for kiosk_dir in kiosk_dirs_on_record(prefix=prefix):
+        at("freeing", str(kiosk_dir))
         where = f"auto-reclaim kiosk folder {kiosk_dir}"
         try:
             bytes_freed = free_kiosk(kiosk_dir, nas_root=nas_root, prefix=prefix, freed_by="daemon")

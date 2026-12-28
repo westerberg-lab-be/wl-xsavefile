@@ -143,6 +143,25 @@ def test_auto_reclaim_frees_through_free_session_and_leaves_a_refusal(monkeypatc
     assert errors == [f"auto-reclaim ar6a {NOW}: refused: a file changed on scratch since archiving"]
 
 
+def test_a_session_that_is_being_read_is_asked_again_by_the_next_pass(monkeypatch, tmp_path):
+    """It is no refusal of the session's, which would keep it for a week."""
+    from wl_xsavefile.archive import auto_reclaim, scratch
+
+    key = {"subject": "ar6c", "session_datetime": NOW}
+
+    def free(*_args, **_said):
+        raise scratch.StillRead("a computation is reading its files")
+
+    monkeypatch.setattr(auto_reclaim, "eligible", lambda now, prefix, limit: [key])
+    monkeypatch.setattr("wl_xsavefile.archive.stage.share_unreachable", lambda root: None)
+    monkeypatch.setattr(auto_reclaim, "_record_refusal", lambda *_args: pytest.fail("recorded"))
+    monkeypatch.setattr(scratch, "free_session", free)
+    monkeypatch.setattr(scratch, "recorded_session_dir", lambda key, prefix: tmp_path)
+    monkeypatch.setattr(auto_reclaim, "free_kiosk_folders", lambda nas_root, *, prefix: ([], []))
+    assert auto_reclaim.auto_reclaim(tmp_path, prefix="x", now=NOW) == (
+        [], [f"auto-reclaim ar6c {NOW}: a computation is reading its files"])
+
+
 def test_a_session_inside_its_grace_is_waiting_with_the_day_it_becomes_free(ready, prefix):
     from wl_xsavefile.archive.auto_reclaim import waiting
 

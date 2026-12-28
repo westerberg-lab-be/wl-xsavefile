@@ -10,8 +10,9 @@ rule spec section 5.1 gives:
 | Verdict    | When                                                                   |
 |------------|-------------------------------------------------------------------------|
 | `down`     | The database is unreachable. Nothing else can be computed.            |
-| `degraded` | Reachable, but something needs a human: stuck jobs, quarantined       |
-|            | sessions, stalled transfers, or scratch below the floor.              |
+| `degraded` | Reachable, but something needs a human: a part of the daemon that    |
+|            | has stopped, stuck jobs, quarantined sessions, stalled transfers, or  |
+|            | scratch below the floor.                                              |
 | `ok`       | Reachable and none of the above.                                      |
 
 This host never emits `unknown` — see `contracts.protocol.Verdict`'s own
@@ -32,6 +33,12 @@ from wl_xsavefile.contracts.protocol import HealthResponse, Reading, Verdict, pl
 from wl_xsavefile.responder.actions import available_actions
 from wl_xsavefile.schema import DEFAULT_PREFIX
 
+#: The two parts of the daemon (`running.py`), for a person who reads the page.
+_DAEMON_LABELS = {"rest": "Processing", "signals": "Processing of the neural signals"}
+
+# A part of the daemon that has stopped outranks what follows it: until it
+# runs again nothing is made, and jobs that are stuck may be its own.
+#
 # Every key `build_health` can emit below, and the priority order it uses to
 # pick `featured` when more than one condition is bad at once. Spec section
 # 5.1's degraded row lists "stuck jobs, quarantined sessions, stalled
@@ -105,6 +112,9 @@ def _featured_key(readings: Readings) -> str:
         return "walk_fault"
     if readings.disk_error is not None:
         return "disk_headroom"
+    for part, _said, faulty in readings.daemon:
+        if faulty:
+            return f"daemon_{part}"
     if readings.stale_jobs:
         return "stuck_jobs"
     if readings.quarantined:
@@ -291,6 +301,8 @@ def build_health(
                 plain_text(f"root not fully scanned — {readings.walk_error}"),
             )
         )
+    readings_out += [reading(f"daemon_{part}", _DAEMON_LABELS[part], plain_text(said))
+                     for part, said, _faulty in readings.daemon]
     readings_out.append(reading("stuck_jobs", "Stuck jobs", _stuck_jobs_value(readings)))
     readings_out.append(reading("disk_headroom", "Disk headroom", _disk_reading_value(readings)))
 

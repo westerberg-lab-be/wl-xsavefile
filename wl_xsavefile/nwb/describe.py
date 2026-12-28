@@ -94,7 +94,11 @@ def _rig_record(record: dict | None) -> dict:
 
 def describe(data, *, status: str, n_critical: int, checksums: list[dict], built_at: datetime.datetime) -> dict:
     """The description of one built file. `data` is `gather.Gathered`."""
+    from wl_xsavefile.nwb.probes import group_name
+    from wl_xsavefile.nwb.signals import KINDS, absences
+
     session, subject, eye = data.session, data.session["subject"], data.eye
+    groups = {probe["serial"]: group_name(probe) for probe in data.probes}
     description = {
         "identity": {
             "identifier": session["identifier"],
@@ -130,6 +134,9 @@ def describe(data, *, status: str, n_critical: int, checksums: list[dict], built
                 "detectors": sorted({table["name"].rsplit("_", 1)[0] for table in eye["detections"]}),
             },
             "behaviour": {"trials": len(data.trials), "events": len(data.events)},
+            # The state of each probe's, by electrode group (`nwb/signals.py::STATES`).
+            "ephys": {kind: {groups[part.probe]: part.state for part in data.signals if part.kind == kind}
+                      for kind in KINDS} if data.signals else None,
         },
         "probes": [{
             "serial": probe["serial"],
@@ -173,7 +180,8 @@ def describe(data, *, status: str, n_critical: int, checksums: list[dict], built
             "clock": session["session_clock"],
             "eye_usable_fraction": (eye or {}).get("usable_fraction") or {"left": None, "right": None},
         },
-        "notes": [*data.condition_notes, *data.trial_notes, *data.probe_notes, *data.span_notes,
+        "notes": [*data.condition_notes, *data.trial_notes, *data.probe_notes,
+                  *absences(data.probes, data.signals), *data.span_notes,
                   *data.eye_notes, *data.order_notes],
         "checksums": {"algorithm": "sha256", "datasets": checksums},
         **_rig_record(data.rig_record),

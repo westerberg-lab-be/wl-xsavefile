@@ -17,17 +17,22 @@ or on fetch -- measured at 31,488 float32 values becoming 488 bytes.
 from __future__ import annotations
 
 import datetime
+import errno
 import json
+import os
 import re
 from collections.abc import Iterable
 from pathlib import Path
+from secrets import token_hex
 from typing import TYPE_CHECKING, Literal
 
 import datajoint as dj
 import numpy as np
 
+from wl_xsavefile.archive.in_use import reading
 from wl_xsavefile.ephys import geometry
 from wl_xsavefile.ephys.params import MODELS, built, checked
+from wl_xsavefile.processes import Unknown, age_s
 from wl_xsavefile.schema import DEFAULT_PREFIX, core, paramset, pipeline, request, timebase
 from wl_xsavefile.timebase.sync_wave import ClockMap
 
@@ -414,16 +419,22 @@ class ProbeClock(dj.Computed):
     knots_ni_s             : <blob>         # and of the NI card's, a straight line from each knot to the next
     """
 
-    def make(self, key: dict) -> None:
+    # Three-part make, as `Preprocessing`'s and for its reason. Reading a probe's whole file in a transaction would also
+    # keep every other process from changing a table that it had read.
+
+    def make_fetch(self, key: dict) -> tuple:
+        return (str(_session_dir(key)),)
+
+    def make_compute(self, key: dict, session_dir: str) -> tuple:
         """Read the wave in both files. A fault of this probe's own files is its row's `reason` and stops no other
         probe; files that are gone raise, as every stage's do, and are never recorded as a probe without the wave
         (`ephys/spikeglx_probes.py::fit_probe_clock`)."""
         from wl_xsavefile.ephys.spikeglx_probes import fit_probe_clock
-        from wl_xsavefile.schema import ingest
 
-        session_key = {k: key[k] for k in pipeline.Session.primary_key}
-        session_dir = Path((ingest.Ingestion & session_key).fetch1("session_dir"))
-        fit = fit_probe_clock(session_dir / key["system"] / key["segment_id"], key["stream"])
+        with reading(Path(session_dir)):
+            return (fit_probe_clock(Path(session_dir) / key["system"] / key["segment_id"], key["stream"]),)
+
+    def make_insert(self, key: dict, fit) -> None:
         self.insert1({
             **key, "method": fit.method, "reason": fit.reason[:255], "n_pairs": fit.n_pairs,
             "n_unpaired_probe": fit.n_unpaired_probe, "n_unpaired_ni": fit.n_unpaired_ni,
@@ -577,8 +588,9 @@ class Preprocessing(dj.Computed):
         parameters, is its row's; files that are gone and every fault of the machine raise and leave none."""
         from wl_xsavefile.ephys.preprocessing import look
 
-        problem, channels = look(Path(session_dir) / key["system"] / key["segment_id"], key["system"], stream,
-                                 _BAND_OF[key["paramset_type"]], sites, MODELS[key["paramset_type"]](**params))
+        with reading(Path(session_dir)):
+            problem, channels = look(Path(session_dir) / key["system"] / key["segment_id"], key["system"], stream,
+                                     _BAND_OF[key["paramset_type"]], sites, MODELS[key["paramset_type"]](**params))
         return problem, [{**key, **electrodes, **channel} for channel in channels]
 
     def make_insert(self, key: dict, problem: str, channels: list[dict]) -> None:
@@ -790,7 +802,10 @@ class Signal(dj.Computed):
                      below: str, channels: list[dict], params: dict, clock: dict | None, offset_s: float,
                      rate: dict) -> tuple:
         """The signal, written, or why there is none (`ephys/making.py::make`). Files that are gone and every fault of
-        the machine raise, and leave neither a row nor a file."""
+        the machine raise, and leave neither a row nor a file.
+
+        The session's folder is held for as long as it is read (`archive/in_use.py`). The file has a name of its own, so
+        whoever removes one that a row named until now never takes this one with it."""
         from spikeinterface import __version__
 
         from wl_xsavefile.ephys.making import Times, make
@@ -800,17 +815,19 @@ class Signal(dj.Computed):
             return below, None, None, None
         kind = key["signal_type"]
         name = (f"insertion{key['insertion_number']}.{stream or key['system']}.{kind}."
-                f"{key['paramset_idx']}-{key['signal_idx']}.h5")
+                f"{key['paramset_idx']}-{key['signal_idx']}.{os.getpid()}-{token_hex(4)}.h5")
         path = Path(key["system"], key["segment_id"], name)
+        _clear_unnamed(key)
         found = {row["electrode"]: (row["label"], bool(row["interpolated"])) for row in channels}
         probes = ClockMap(np.array(clock["probe_s"]), np.array(clock["ni_s"])) if clock else None
-        problem, made = make(
-            Path(session_dir) / key["system"] / key["segment_id"], key["system"], stream, sites,
-            MODELS[key["paramset_type"]](**filters), found, kind, MODELS[kind](**params),
-            Times(probes, rate_fit_from_row(rate).scale, offset_s), signals_dir(session_dir) / path,
-            {"parameters": json.dumps({**filters, **params}), "software": f"SpikeInterface {__version__}",
-             "clock_method": clock["method"] if clock else key["system"],
-             "clock_reason": clock["reason"] if clock else ""})
+        with reading(Path(session_dir)):
+            problem, made = make(
+                Path(session_dir) / key["system"] / key["segment_id"], key["system"], stream, sites,
+                MODELS[key["paramset_type"]](**filters), found, kind, MODELS[kind](**params),
+                Times(probes, rate_fit_from_row(rate).scale, offset_s), signals_dir(session_dir) / path,
+                {"parameters": json.dumps({**filters, **params}), "software": f"SpikeInterface {__version__}",
+                 "clock_method": clock["method"] if clock else key["system"],
+                 "clock_reason": clock["reason"] if clock else ""})
         return problem, made, str(path), stream
 
     def make_insert(self, key: dict, problem: str, made, path: str | None, stream: str | None) -> None:
@@ -820,14 +837,42 @@ class Signal(dj.Computed):
             self.insert1(row)
             return
         session_dir = _session_dir(key)
-        if not session_dir.is_dir():
-            # Freed while the file was made, and its signals' rows and files with it.
+        try:
+            # Freed since it was read, its signals' rows and files are gone, and these would be left for good. Freed
+            # from here on, its rows are deleted once this transaction has ended: that waits for these.
+            with reading(session_dir):
+                if not (signals_dir(session_dir) / path).is_file():
+                    # Freed and restored since: the folder is there again, and the signal went with the old one.
+                    raise FileNotFoundError(errno.ENOENT, "the signal was removed before its row was stored", path)
+                self.insert1({**row, "stream": stream, "path": path, "digest": made.digest,
+                              "n_bytes": made.n_bytes, "rate_hz": made.rate_hz, "n_samples": made.n_samples,
+                              "scale_uv": made.scale_uv, "edge_ms": made.edge_ms, "early_ms": made.early_ms})
+                self.Gap.insert([{**key, "start_s": start_s, "stop_s": stop_s} for start_s, stop_s in made.gaps])
+        except BaseException:
             (signals_dir(session_dir) / path).unlink(missing_ok=True)
-            raise FileNotFoundError(f"{session_dir} is gone, and so is what its signals were made of")
-        self.insert1({**row, "stream": stream, "path": path, "digest": made.digest,
-                      "n_bytes": made.n_bytes, "rate_hz": made.rate_hz, "n_samples": made.n_samples,
-                      "scale_uv": made.scale_uv, "edge_ms": made.edge_ms, "early_ms": made.early_ms})
-        self.Gap.insert([{**key, "start_s": start_s, "stop_s": stop_s} for start_s, stop_s in made.gaps])
+            raise
+
+
+#: The end of the name of each file that `Signal` writes, or began to: the process that made it.
+_MADE_BY = re.compile(r"\.(\d+)-[0-9a-f]{8}\.h5(?:\.spool|\.partial)?$")
+
+
+def _clear_unnamed(key: dict) -> None:
+    """Remove from the folder of `key`'s segment what no row names and no process can still name: what a killed one
+    left, and a signal that was refused because what it was made of had changed meanwhile."""
+    folder = signals_dir(_session_dir(key)) / key["system"] / key["segment_id"]
+    left = [path for path in folder.glob("*") if (by := _MADE_BY.search(path.name)) and _ended(int(by[1]))]
+    # The rows after the processes: one that has ended adds none.
+    for path in set(left) - _signal_files({k: key[k] for k in pipeline.Session.primary_key}) if left else ():
+        path.unlink(missing_ok=True)
+
+
+def _ended(pid: int) -> bool:
+    """Whether the process makes no signal any more. This one makes one at a time, and has yet to begin."""
+    try:
+        return pid == os.getpid() or age_s(pid) is None
+    except Unknown:
+        return False
 
 
 def _holding():
@@ -864,6 +909,37 @@ def signals_waiting(session_key: dict) -> tuple[int, int]:
     owed = (_holding() & session_key) - Signal.proj(by="signal_idx", of="signal_type")
     failed = len({tuple(row[name] for name in Preprocessing.primary_key) for row in _failures(Signal, owed)})
     return failed, len(owed) - failed
+
+
+#: What `signal_states` calls a probe in a segment by.
+STATE_KEY = ("subject", "session_datetime", "segment_id", "probe_serial")
+#: The worst first: what one recording is called that is of two insertions.
+_STATES = ("waiting", "failed", "stimulated", "present")
+
+
+def worst_state(states: Iterable[str]) -> str:
+    return min(states, key=_STATES.index)
+
+
+def signal_states(keys: list[dict]) -> dict[tuple, dict[str, str]]:
+    """How the LFP and the MUA of every placed probe in every SpikeGLX segment of the sessions `keys` stand, by
+    `STATE_KEY` and kind, in the words of a data file (`nwb/signals.py::STATES`): `present`, `failed` or `stimulated`, of
+    the signal that `held_signal` names, and `waiting` while that is not made. A probe that is not there was not placed."""
+    from wl_xsavefile.ephys.preprocessing import STIMULATED
+
+    spikeglx = {"system": "spikeglx"}
+    made = {}
+    for row in (Signal & _holding() & keys & spikeglx).proj("kind", "problem", "made_at").to_dicts(
+            order_by=("made_at", "signal_idx")):
+        problem = row["problem"]
+        made.setdefault((*(row[name] for name in SegmentConfig.primary_key), row["kind"]),
+                        "present" if not problem else "stimulated" if problem.startswith(STIMULATED) else "failed")
+    states: dict[tuple, dict[str, list[str]]] = {}
+    for row in (SegmentConfig.proj() * ProbeInsertion.proj("probe_serial") & keys & spikeglx).to_dicts():
+        its = states.setdefault(tuple(row[name] for name in STATE_KEY), {kind: [] for kind in _BAND_OF_SIGNAL})
+        for kind, found in its.items():
+            found.append(made.get((*(row[name] for name in SegmentConfig.primary_key), kind), "waiting"))
+    return {where: {kind: worst_state(found) for kind, found in its.items()} for where, its in states.items()}
 
 
 def _session_dir(key: dict) -> Path:

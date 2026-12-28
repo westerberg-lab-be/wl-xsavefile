@@ -19,7 +19,9 @@ from pathlib import Path
 
 import h5py
 
+from wl_xsavefile.archive.room import apart, require_room
 from wl_xsavefile.nwb.validate import inspect_file, n_critical
+from wl_xsavefile.running import at
 
 SUBJECT = "/general/subject"
 # The four datasets a correction rewrites, and the only ones it may: every
@@ -227,8 +229,10 @@ def correct(key: dict, shares: dict, day: datetime.date) -> str | None:
     before = _stamp(live)
     partial = live.with_name(live.name + ".partial")
     try:
+        # HDF5 patches the copy, and a disk that fills meanwhile ends the process it is in (`archive/room.py`).
+        require_room(partial.parent, live.stat().st_size)
         shutil.copyfile(live, partial)
-        note = patch_subject(partial, current, day)
+        note = apart(patch_subject, partial, current, day)
         changed = mismatches(partial, others)
         if changed:
             raise ChangedData(f"{live}: {len(changed)} written-once dataset(s) changed, first {changed[0]}; "
@@ -445,6 +449,7 @@ def run_corrections(slow, fast=None, freed: list[dict] | None = None,
     down.update({tier: f"the {tier} share is not configured" for tier in ("slow", "fast") if tier not in shares})
     held_back = dict.fromkeys(down, 0)
     for key in stale:
+        at("NWB files", key)
         try:
             session = {"subject": key["subject"], "session_datetime": key["session_datetime"]}
             placement = current_placement(key)

@@ -49,6 +49,7 @@ from wl_xsavefile.archive.store import ARRAY_GROUP, VERBATIM_GROUP
 from wl_xsavefile.contracts.done import DoneMarker
 from wl_xsavefile.contracts.kiosk import KIOSK_DIRNAME
 from wl_xsavefile.contracts.paths import DONE_MARKER_FILENAME, SYSTEMS, XCON_DIRNAME
+from wl_xsavefile.progress import moved
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +149,7 @@ def hash_reconstruction(store_path: Path, relative_path: str) -> str:
     digest = _blake3.blake3()
     for block in iter_reconstruct(store_path, relative_path):
         digest.update(block)
+        moved()
     return digest.hexdigest()
 
 

@@ -115,7 +115,8 @@ def _comment_members(comment: str) -> list[str] | None:
 # `test_the_databases_are_the_ones_the_pipeline_declares` holds this list to
 # what activating every schema binds.
 DATABASES: tuple[str, ...] = (
-    "archive", "behaviour", "consensus", "core", "coverage", "detect", "ephys", "events", "eye", "ingest",
+    "archive", "behaviour", "consensus", "core", "coverage", "daemon_run", "detect", "ephys", "events", "eye",
+    "ingest",
     "main_sequence", "nwb", "paramset", "request", "tape", "timebase",
     "lab", "subject", "session", "event", "trial",
 )

@@ -145,6 +145,25 @@ def test_a_verified_session_is_handed_to_archival(tmp_path, dj_conn, prefix):
     assert session_dir in _called_session_dirs(archived)
 
 
+def test_the_daemon_says_which_session_it_archives_and_that_it_gets_on(tmp_path, dj_conn, prefix):
+    """Four probes and eight hours take six hours, for each session."""
+    from wl_xsavefile import progress, running
+
+    _session_dir, key = _land(tmp_path, prefix, "trig9", verify=True)
+    archive, seen = daemon.archive_session, []
+
+    def archiving(session_dir, nas_root, its, **said):
+        before = progress.count()
+        done = archive(session_dir, nas_root, its, **said)
+        seen.append((its["subject"], running._AT.get()._doing[:2], progress.count() - before))
+        return done
+
+    with patch("wl_xsavefile.daemon.archive_session", archiving):
+        daemon.run_once(prefix=prefix, only="rest", nas_root=_nas(tmp_path), host="vault", share="cold")
+    (one,) = [found for found in seen if found[0] == "trig9"]
+    assert one[1] == ("archive", f"trig9 @ {key['session_datetime']:%Y-%m-%d %H:%M}") and one[2] > 10
+
+
 def test_a_session_ingested_with_no_verify_is_not_archived(tmp_path, dj_conn, prefix):
     """`--no-verify` makes `ingest/verify.py` return `Integrity.SKIPPED` with
     an EMPTY mismatch list, so a check that branched on the mismatch list

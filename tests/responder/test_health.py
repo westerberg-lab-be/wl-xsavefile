@@ -42,6 +42,46 @@ def _base_readings(**overrides) -> Readings:
     return Readings(**base)
 
 
+@pytest.fixture(autouse=True)
+def daemon_rows(monkeypatch) -> dict:
+    """Both parts of the daemon came to their end just now, unless a test says otherwise: nobody runs it here."""
+    now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+    row = {"started_at": now, "alive_at": now, "doing": None, "doing_since": None, "moved_at": None, "finished_at": now,
+           "unfinished_since": None}
+    rows = {"rest": dict(row), "signals": dict(row)}
+    monkeypatch.setattr("wl_xsavefile.running.last_runs", lambda _prefix: rows)
+    return rows
+
+
+@pytest.mark.parametrize("part", ["rest", "signals"])
+def test_a_part_of_the_daemon_that_stopped_degrades_the_verdict(scanned, monkeypatch, daemon_rows, part):
+    """Nothing is made until it runs again, so it outranks what may only follow from it."""
+    root, prefix = scanned(f"rspdmn{part[0]}")
+    monkeypatch.setattr("wl_xsavefile.cli.report.scratch_headroom", lambda path: (2000, True))
+    monkeypatch.setattr("wl_xsavefile.daemon.count_stale_jobs", lambda *a, **k: 3)
+    values = {reading.key: reading.value for reading in build_health(root, prefix=prefix).readings}
+    assert values["daemon_rest"] == values["daemon_signals"] == "last pass ended 0 min ago"
+    daemon_rows[part]["alive_at"] -= datetime.timedelta(hours=5, minutes=1)
+    health = build_health(root, prefix=prefix)
+    assert health.verdict == "degraded"
+    (featured,) = [reading for reading in health.readings if reading.featured]
+    assert (featured.key, featured.value) == (f"daemon_{part}", "no sign of life for 5 h")
+    daemon_rows[part] = None
+    (featured,) = [reading for reading in build_health(root, prefix=prefix).readings if reading.featured]
+    assert (featured.key, featured.value) == (f"daemon_{part}", "has never run")
+
+
+def test_a_long_step_of_a_living_pass_is_no_fault(scanned, monkeypatch, daemon_rows):
+    root, prefix = scanned("rspdmnl")
+    monkeypatch.setattr("wl_xsavefile.cli.report.scratch_headroom", lambda path: (2000, True))
+    monkeypatch.setattr("wl_xsavefile.daemon.count_stale_jobs", lambda *a, **k: 0)
+    now = daemon_rows["signals"]["alive_at"]
+    daemon_rows["signals"].update(doing="Signal", doing_since=now - datetime.timedelta(hours=9, minutes=1),
+                                  unfinished_since=now - datetime.timedelta(hours=30))
+    (said,) = [reading for reading in build_health(root, prefix=prefix).readings if reading.key == "daemon_signals"]
+    assert said.value == "at Signal for 9 h" and not said.featured
+
+
 def test_a_healthy_root_is_ok(scanned, monkeypatch):
     """Health is a `Readings`-shaped claim about the ONE session `scanned`
     just landed, not a claim about the whole shared test database or the

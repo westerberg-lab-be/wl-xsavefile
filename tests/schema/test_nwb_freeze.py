@@ -7,6 +7,7 @@ the `.nwb`, `expected.json`, `inputs.json` and, for a graft, `inputs/xcon/`."""
 from __future__ import annotations
 
 import datetime
+import functools
 import json
 import os
 import shutil
@@ -40,8 +41,8 @@ def _commit() -> str:
 def test_freeze_every_case(daemon_module, prefix, tmp_path_factory):
     from tests.schema.frozen_cases import CASES, KINDS, XCON_FIXTURES, build_cases, cases_of
     from wl_xsavefile.nwb.layout import LAYOUT
-    from wl_xsavefile.nwb.read import read_session
-    from wl_xsavefile.nwb.read_layouts.expected import summary
+    from wl_xsavefile.nwb.read import read_session, read_signal
+    from wl_xsavefile.nwb.read_layouts.expected import samples, summary
 
     out = Path(OUT)
     assert out.is_dir() and not any(out.iterdir()), f"{out} must be an empty folder: the frozen set is never edited"
@@ -55,7 +56,10 @@ def test_freeze_every_case(daemon_module, prefix, tmp_path_factory):
         nwb = folder / result.path.name
         shutil.copyfile(result.path, nwb)
         session = read_session(nwb)
-        (folder / "expected.json").write_text(json.dumps(summary(session), indent=1, sort_keys=True) + "\n")
+        expected = summary(session)
+        if session.signals:
+            expected["samples"] = samples(session, functools.partial(read_signal, nwb))
+        (folder / "expected.json").write_text(json.dumps(expected, indent=1, sort_keys=True) + "\n")
         spec = CASES[case]
         inputs = {"case": case, "layout": LAYOUT, "spec": spec, "about": KINDS[spec["kind"]],
                   "subject": session.identity.subject,

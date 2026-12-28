@@ -1,0 +1,97 @@
+{
+ "digests": {
+  "blocks": "e1282a41abe4506cc41a01765b3243166b29433928c9d7b010f002f0dccd31f0",
+  "conditions": "057e5c16c285d0ce3cb5258afea3c634694b243e03042d48884968df0e3f645a",
+  "runs": "49a4e23af14984b17930833eeb2505a30058f69b9a872a9ef2f189268cea8f9d",
+  "signal_electrodes/insertion-1/lfp": "630395c1b3ecb749797dca77e6ef932871837577e3e17efef9b21957695fc438",
+  "signal_electrodes/insertion-1/mua": "630395c1b3ecb749797dca77e6ef932871837577e3e17efef9b21957695fc438",
+  "signal_electrodes/insertion-2/lfp": "81bb379d2470e99c138c674a3294a5b66234931288e5ff3eb9baa300e34a221a",
+  "signal_electrodes/insertion-2/mua": "81bb379d2470e99c138c674a3294a5b66234931288e5ff3eb9baa300e34a221a",
+  "signal_gaps/insertion-1/lfp": "9d201384424f8035db039cbe262a686da0afcf9c5bfd7287e9182a7d70163948",
+  "signal_gaps/insertion-1/mua": "3b6599e2ff45ebab86ef3586953277526cfd5e6ca8d903034d87c19169b775d0",
+  "signal_gaps/insertion-2/lfp": "526c04caca7e8b8d5a7f564141c2d040b9a297d06348e5aa9411ddc1fa03b940",
+  "signal_gaps/insertion-2/mua": "fd9fb95b4afddbe29e770c12476a979605c47d9e7f5d51369d64e0cbf352e057",
+  "signals/insertion-1/lfp": "54aeb864e36d72fe8a14880682f31eb3bd1ac6f048a02d8c2b296e1fdefa1e81",
+  "signals/insertion-1/mua": "576e8f005cfd7fe518ff339dbc06e70d17cfce336b965b3d90d555218fac6a8a",
+  "signals/insertion-2/lfp": "0fbbfc0b2b8e075682dd11a44f1f937c72e5f6dd184e473c24441db4ff347a56",
+  "signals/insertion-2/mua": "2182a004ba61d8d7b21d863039d7ed62a1931605d9b0809fc7165387ab312d0c",
+  "task_events": "d7009854426530152d2a030b39ce519644e3fa1efcb0e944b7207ac4abd42f77",
+  "trials": "e142dd6bbd3a15428a405b6dee0e4b2e65b859315225bdf65d5be6e54a6156c2"
+ },
+ "identity": {
+  "activation_id": 0,
+  "demo": null,
+  "identifier": "frzsig01.2024-02-08_01.montage-1.activation-0",
+  "layout": 8,
+  "montage_id": "1",
+  "rig": "rig-a",
+  "role": "canonical",
+  "session_datetime": "2024-02-08T09:00:00+00:00",
+  "session_id": "2024-02-08_01",
+  "session_start_time": "2024-02-08T09:00:00+00:00",
+  "subject": "frzsig01",
+  "subject_details": {
+   "date_of_birth": "2016-03-02T00:00:00+00:00",
+   "description": "Species, sex and date of birth as wl.works' job requests last stated them (design spec section 9); one no request stated is unknown here: sex U, no species, no date of birth.",
+   "sex": "F",
+   "species": "Macaca mulatta",
+   "subject_id": "frzsig01"
+  },
+  "supersedes_activation_id": null
+ },
+ "layout": 8,
+ "rows": {
+  "blocks": 1,
+  "conditions": 2,
+  "runs": 1,
+  "signal_electrodes/insertion-1/lfp": 8,
+  "signal_electrodes/insertion-1/mua": 8,
+  "signal_electrodes/insertion-2/lfp": 8,
+  "signal_electrodes/insertion-2/mua": 8,
+  "signal_gaps/insertion-1/lfp": 3,
+  "signal_gaps/insertion-1/mua": 3,
+  "signal_gaps/insertion-2/lfp": 1,
+  "signal_gaps/insertion-2/mua": 2,
+  "signals/insertion-1/lfp": 1,
+  "signals/insertion-1/mua": 1,
+  "signals/insertion-2/lfp": 1,
+  "signals/insertion-2/mua": 1,
+  "task_events": 12,
+  "trials": 2
+ },
+ "samples": {
+  "insertion-1/lfp": {
+   "microvolts": "9e1fb476b419e6523457399b3f1058291cb0f25b378484be0e4750c3763ccdd8",
+   "shape": [
+    3193,
+    8
+   ],
+   "times": "6503ccdd1ff05a5e0609c9b9e7f36a01a0b4e6e0c6e170dda0ed7015fb30bc34"
+  },
+  "insertion-1/mua": {
+   "microvolts": "5185d44f3d1448a6d46bd83982897a1c36edc20b1cb04ed374ad3e706c236461",
+   "shape": [
+    6392,
+    8
+   ],
+   "times": "c4256de86e6938020ffe38cf3fa6ddd80d3dd663afb4c2441ae54df9ac99ba29"
+  },
+  "insertion-2/lfp": {
+   "microvolts": "c2a010679fa604f3c4d168e0bbbe8af4dec0585bedaa5a39e87e513099512647",
+   "shape": [
+    3301,
+    8
+   ],
+   "times": "4f1bf5076101f1e80e84ce7e35f782766dce8f3367e01b5ee24c5ea08dfae6c3"
+  },
+  "insertion-2/mua": {
+   "microvolts": "b9784568042cefdd0377db3d27ce42267a9060301cae106bbe2dcfb7f0f11e53",
+   "shape": [
+    6602,
+    8
+   ],
+   "times": "10a03cda2ce95f7f6cf298f1952237f20861049f80b5566a1aa99738cea1fd8f"
+  }
+ },
+ "series": {}
+}

@@ -32,6 +32,7 @@ import shutil
 from pathlib import Path
 
 from wl_xsavefile.nwb.checksums import dataset_checksums
+from wl_xsavefile.running import at
 
 # The top-level folder NWB files get on either share, apart from the raw
 # archive's `<subject>/<session>` folders.
@@ -349,6 +350,7 @@ def run_publish(slow: Share, fast: Share | None = None, freed: list[dict] | None
     for key in pending.keys():
         if {"subject": key["subject"], "session_datetime": key["session_datetime"]} in freed:
             continue
+        at("NWB files", key)
         try:
             publish(key, slow, fast, wanted_fast)
             published += 1
@@ -443,6 +445,7 @@ def run_placement(slow: Share, fast: Share) -> tuple[int, list[str]]:
     shares = {"slow": slow, "fast": fast}
     moved, errors, every = 0, [], placement_history()
     for key in _published().keys():
+        at("NWB files", key)
         try:
             # Read before this pass moves anything: a move appends to its own
             # file's history alone, after that file's turn.

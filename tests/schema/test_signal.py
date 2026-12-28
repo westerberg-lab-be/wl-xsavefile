@@ -3,7 +3,9 @@ and the MUA of every probe in every segment, as files beside the session's folde
 
 from __future__ import annotations
 
+import datetime
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +15,7 @@ import spikeinterface
 from tests.ephys.recorded_run import AP_BIT_UV, LF_BIT_UV, imro_1, write_band
 from tests.ephys.test_chain import AP_HZ, LF_HZ, N, _brain
 from tests.identities import new_animal, new_serial
+from tests.other_process import other_process
 from tests.schema.test_preprocessing import (
     BANKS,
     _age,
@@ -101,6 +104,7 @@ def sessions(dj_conn, prefix, tmp_path_factory):
                             sync_wave=SyncWaveSpec(probe_drift_ppm=(PPM["imec0"], PPM["imec1"]))),
         "one": _recorded(tmp_path_factory, _write), "no_lf": _recorded(tmp_path_factory, without_lf),
         "swapped": _recorded(tmp_path_factory, _write, probes=2),
+        "corrected": _recorded(tmp_path_factory, _write, probes=2),
     }
     _pass(prefix, made["one"][0])
     for key, serials in made.values():
@@ -346,6 +350,71 @@ def test_a_persons_choice_makes_a_second_signal_that_holds_and_keeps_the_first(o
     assert not ephys.Signal().key_source & one
 
 
+def test_the_states_are_those_of_the_signals_that_hold(sessions):
+    """The listing asks for all of them at once, and `held_signal` for one probe: they must not differ."""
+    from wl_xsavefile.schema import ephys
+
+    keys = [key for key, _serials in sessions.values()]
+    states = ephys.signal_states(keys)
+    placed = (ephys.SegmentConfig * ephys.ProbeInsertion.proj("probe_serial") & keys).to_dicts()
+    assert set(states) == {tuple(row[name] for name in ephys.STATE_KEY) for row in placed} and len(placed) == 6
+    for row in placed:
+        said = states[tuple(row[name] for name in ephys.STATE_KEY)]
+        for kind in ("lfp", "mua"):
+            held = ephys.Signal & ephys.held_signal(row, kind)
+            assert said[kind] == ("failed" if held.fetch1("problem") else "present")
+    key, (serial,) = sessions["no_lf"]
+    assert [said for where, said in states.items() if where[-1] == serial] == [{"lfp": "failed", "mua": "present"}]
+
+
+def test_a_signal_that_is_to_be_made_again_is_waited_for(one, prefix):
+    from wl_xsavefile.schema import ephys
+
+    def said():
+        (states,) = ephys.signal_states([one]).values()
+        return states["lfp"], states["mua"]
+
+    assert said() == ("present", "present")
+    ephys.choose_preprocessing(_segment(one), "ap", {"labels": {7: "dead"}, "reference_mode": "none"})
+    assert said() == ("present", "waiting")  # the older one is there, and no longer the one to use
+    ephys.Preprocessing.populate(one)
+    assert said() == ("present", "waiting")
+    ephys.Signal.populate(one)
+    assert said() == ("present", "present")
+
+
+def test_of_two_signals_of_the_same_filters_the_first_made_is_the_one_that_holds(one):
+    """The second is by other parameters of the signal's own, and could not be made."""
+    from wl_xsavefile.schema import ephys, paramset
+
+    (row,) = _rows(one, kind="lfp")
+    other = paramset.register("lfp", {"lfp_lowpass_hz": 90.0})
+    second = {**row, "signal_idx": other, "problem": "bad", "made_at": row["made_at"] + datetime.timedelta(seconds=1)}
+    ephys.Signal.insert1(second, allow_direct_insert=True)
+    try:
+        (states,) = ephys.signal_states([one]).values()
+        assert states["lfp"] == "present" and ephys.held_signal(_segment(one), "lfp") == _where(row)
+    finally:
+        (ephys.Signal & _where(second)).delete(prompt=False)
+
+
+def test_a_probe_that_stimulated_says_so_and_two_insertions_have_the_worse(one, monkeypatch):
+    """By words, since no stage can place an Intan's probe, or a probe that was moved while it recorded."""
+    from wl_xsavefile.ephys.preprocessing import STIMULATED
+    from wl_xsavefile.schema import ephys
+
+    row = _where(_rows(one, kind="mua")[0])
+    ephys.Signal.update1({**row, "problem": f"{STIMULATED}: x"})
+    try:
+        (states,) = ephys.signal_states([one]).values()
+        assert states == {"lfp": "present", "mua": "stimulated"}
+    finally:
+        ephys.Signal.update1({**row, "problem": ""})
+    assert [ephys.worst_state(states) for states in (
+        ["present"], ["present", "stimulated"], ["stimulated", "failed"], ["failed", "waiting", "present"])] == [
+        "present", "stimulated", "failed", "waiting"]
+
+
 def test_of_two_rows_by_default_sets_the_first_holds_and_gets_the_signal(one, prefix, monkeypatch):
     """A person asked for a later version's defaults, and took that back."""
     from wl_xsavefile.schema import ephys
@@ -487,6 +556,198 @@ def test_a_session_freed_while_a_signal_is_made_gets_neither_the_row_nor_the_fil
     finally:
         (tmp_path / "away").rename(session_dir)
     assert not ephys.Signal & _where(row) and len(_files(one)) == 1
+
+
+#: Another process that makes the signals under one key, and waits before the file is written or once it is.
+_MAKES = """
+import json
+from wl_xsavefile.ephys import making
+from wl_xsavefile.schema import ephys
+
+daemon.activate_all(prefix=PREFIX)
+write, when = making.write, argv[3]
+
+def waiting(path, *args, **kwargs):
+    if when == "before":
+        say(path)
+        told()
+    digest = write(path, *args, **kwargs)
+    if when == "after":
+        say(path)
+        told()
+    return digest
+
+making.write = waiting
+result = ephys.Signal.populate(argv[2], reserve_jobs=True, suppress_errors=True)
+say(json.dumps([error for _key, error in result["error_list"]]))
+"""
+
+
+def _sql(row) -> str:
+    from wl_xsavefile.schema import ephys
+
+    return " AND ".join(f"`{name}` = '{row[name]}'" for name in ephys.Signal.primary_key)
+
+
+def _unmade(row) -> None:
+    from wl_xsavefile.schema import ephys
+
+    ephys.signal_path(row).unlink()
+    (ephys.Signal & _where(row)).delete(prompt=False)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_session_is_held_for_as_long_as_another_process_makes_its_signal(one, prefix, when):
+    from wl_xsavefile.archive.in_use import InUse, moving
+
+    (row,) = _rows(one, kind="lfp")
+    _unmade(row)
+    session_dir = _folder(one).parent
+    with other_process(_MAKES, prefix, _sql(row), when) as other:
+        other.hears()
+        with pytest.raises(InUse), moving(session_dir):
+            pass
+        other.tell()
+        assert other.hears() == "[]" and other.ends() == 0
+    with moving(session_dir):
+        pass
+    assert [made["digest"] for made in _rows(one, kind="lfp")] == [row["digest"]]
+    assert _files(one) == sorted(path for path in map(_path, _rows(one)))
+
+
+def _path(row) -> Path:
+    from wl_xsavefile.schema import ephys
+
+    return ephys.signal_path(row)
+
+
+@pytest.mark.parametrize("table", ["ProbeClock", "Preprocessing", "Signal"])
+def test_a_session_that_is_being_freed_is_read_by_none(one, table):
+    from wl_xsavefile import daemon
+    from wl_xsavefile.archive.in_use import InUse, moving
+    from wl_xsavefile.schema import ephys
+
+    row = _rows(one)[0]
+    (getattr(ephys, table) & one).delete(prompt=False)
+    try:
+        with moving(_folder(one).parent), pytest.raises(InUse) as raised:
+            getattr(ephys, table).populate(one)
+        # As a fault of the machine it is tried again after an hour.
+        assert daemon._passes(f"{type(raised.value).__name__}: {raised.value}")
+        assert not getattr(ephys, table) & one
+    finally:
+        ephys.ProbeClock.populate(one)
+    assert row["path"]
+
+
+def test_a_signal_whose_session_is_being_freed_when_it_is_done_is_not_kept(one, monkeypatch):
+    from wl_xsavefile.archive.in_use import InUse, moving
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="lfp")
+    _unmade(row)
+    insert = ephys.Signal.make_insert
+
+    def being_freed(self, *args):
+        assert len(_files(one)) == 2
+        with moving(_folder(one).parent):
+            insert(self, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ephys.Signal, "make_insert", being_freed)
+        with pytest.raises(InUse):
+            ephys.Signal.populate(_where(row))
+    assert not ephys.Signal & _where(row) and len(_files(one)) == 1
+
+
+def test_a_signal_that_went_with_the_old_copy_of_its_session_is_not_kept(one, monkeypatch):
+    """Freed and restored between the computation and its row: the folder is there again, and the file is not."""
+    from wl_xsavefile import daemon
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="lfp")
+    _unmade(row)
+    insert = ephys.Signal.make_insert
+
+    def restored(self, key, problem, made, path, *args):
+        (ephys.signals_dir(_folder(one).parent) / path).unlink()
+        insert(self, key, problem, made, path, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ephys.Signal, "make_insert", restored)
+        with pytest.raises(FileNotFoundError) as raised:
+            ephys.Signal.populate(_where(row))
+    assert daemon._passes(f"{type(raised.value).__name__}: {raised.value}")
+    assert not ephys.Signal & _where(row)
+    ephys.Signal.populate(_where(row))
+    assert len(_files(one)) == 2
+
+
+def _relinked() -> tuple[int, list[str]]:
+    """What a pass does of a corrected position."""
+    from wl_xsavefile import daemon
+
+    daemon._montage_stage()
+    return daemon._link_stage()
+
+
+@pytest.mark.parametrize("corrected", ["once", "and_back"])
+def test_a_link_corrected_while_another_process_makes_the_signal_does_not_wait_and_loses_nothing(
+        sessions, prefix, corrected):
+    """The other finds that what it had read is gone, and stores nothing. What is made since is not taken for its."""
+    from wl_xsavefile.schema import ephys
+
+    key, serials = sessions["corrected"]
+    _put(key, serials, prefix, seq=1 if corrected == "once" else 3)
+    _pass(prefix, key)
+    (row,) = _rows(key, kind="lfp", insertion_number=1)
+    _unmade(row)
+    with other_process(_MAKES, prefix, _sql(row), "after") as other:
+        first = Path(other.hears())
+        _put(key, serials[::-1], prefix, seq=2 if corrected == "once" else 4)
+        assert _relinked() == (2, []) and first.is_file()
+        if corrected == "and_back":
+            _put(key, serials, prefix, seq=5)
+            assert _relinked() == (2, [])
+        ephys.Preprocessing.populate(key)
+        ephys.Signal.populate(key)
+        # Its maker is still at work, so it is not taken for left behind.
+        assert first.is_file()
+        rows = _rows(key)
+        other.tell()
+        said = other.hears()
+        assert other.ends() == 0
+    if corrected == "once":
+        assert "make_fetch" in said or "Integrity" in said, said
+    assert _rows(key) == rows and len(rows) == 4 and all(_path(row).is_file() for row in rows)
+    # What it left goes with the next signal that is made of that segment.
+    _unmade(rows[0])
+    ephys.Signal.populate(key)
+    assert _files(key) == sorted(map(_path, _rows(key)))
+
+
+def test_what_a_killed_process_left_goes_with_the_next_signal(one, prefix):
+    from wl_xsavefile.schema import ephys
+
+    (row,) = _rows(one, kind="lfp")
+    _unmade(row)
+    with other_process(_MAKES, prefix, _sql(row), "after") as other:
+        left = Path(other.hears())
+        spool = left.with_name(f".{left.name}.spool")
+        spool.write_bytes(b"0")
+        other.kill()
+    # And what this process made before, and was refused.
+    refused = left.with_name(f"{left.name.rsplit('.', 2)[0]}.{os.getpid()}-00000000.h5")
+    refused.write_bytes(b"0")
+    kept = left.with_name("a-persons-own.h5")
+    kept.write_bytes(b"0")
+    try:
+        (ephys.Signal.jobs & _where(row)).delete_quick()
+        ephys.Signal.populate(_where(row))
+        assert _files(one) == sorted([kept, *map(_path, _rows(one))]) and not spool.exists() and not left.exists()
+        assert not refused.exists()
+    finally:
+        kept.unlink()
 
 
 def test_a_clock_made_again_has_the_signals_made_again(one):

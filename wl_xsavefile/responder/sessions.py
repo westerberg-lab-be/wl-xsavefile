@@ -20,9 +20,9 @@ def list_sessions(since: int | None, limit: int | None = None, prefix: str = DEF
     the first `limit` of them when `limit` is given, and the cursor is then the
     latest `change_seq` on the page (`since`, or 0, on an empty one)."""
     from wl_xsavefile.listing import entry
-    from wl_xsavefile.schema import core, ephys, ingest, timebase
+    from wl_xsavefile.schema import archive, core, ephys, ingest, timebase
 
-    for module in (ingest, core, ephys, timebase):
+    for module in (ingest, core, ephys, timebase, archive):
         module.activate(prefix=prefix)
     changes = ingest.SessionChange if since is None else ingest.SessionChange & f"change_seq > {int(since)}"
     latest: dict[tuple, int] = {}

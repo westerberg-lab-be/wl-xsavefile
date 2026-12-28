@@ -33,16 +33,22 @@ BLOCKING = ("ERROR", "PYNWB_VALIDATION", "CRITICAL")
 # says nothing about the file: nwbinspector 0.7's column checks index row 0
 # and raise on every empty table. It is kept with the other findings.
 _CHECK_RAISED = "During evaluation of "
+# ...and except a probe's signal called lying on its side for having fewer
+# samples than channels: a run under a second of 384 channels has. That each
+# column has its electrode is another check's, `check_electrical_series_dims`.
+_SHORT = ("check_data_orientation", "/processing/ecephys/")
 
 
 def blocks(finding: dict) -> bool:
     """Whether a finding makes the file `invalid`."""
     if finding["importance"] == "ERROR" and finding["check"].startswith(_CHECK_RAISED):
         return False
+    if finding["check"] == _SHORT[0] and finding["location"].startswith(_SHORT[1]):
+        return False
     return finding["importance"] in BLOCKING
 
 
 def n_critical(findings: list[dict]) -> int:
     """How many findings make the file `invalid`: those at CRITICAL
-    importance or above, less the inspector's own crashed checks."""
+    importance or above, less those `blocks` says nothing of the file."""
     return sum(1 for finding in findings if blocks(finding))

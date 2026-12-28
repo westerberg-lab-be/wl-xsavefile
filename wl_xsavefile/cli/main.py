@@ -236,6 +236,14 @@ def _request_detectors(parser: argparse.ArgumentParser, args: argparse.Namespace
         parser.error(f"--with-detector: {error}")
 
 
+def _print_errors(report: dict) -> int:
+    """The end of what `wlxsf daemon` prints. A pass with errors has done the rest of its work, so it answers 0."""
+    print("errors:" if report["errors"] else "errors: none")
+    for error in report["errors"]:
+        print(f"  {error}")
+    return 0
+
+
 def absolute_path(text: str) -> Path:
     """An NWB root, absolute: a file's recorded path must not depend on where
     the command was run (the older minors' b42)."""
@@ -284,6 +292,10 @@ def main(argv: list[str] | None = None) -> int:
     # DEFAULT_PREFIX, not a second literal: the prefix carries its own
     # separator and a copy here is exactly how `wlxsflab` would come back.
     daemon_p.add_argument("--prefix", default=DEFAULT_PREFIX)
+    # Two processes, so that nothing waits for hours for a probe's MUA (`docs/ops/daemon.md`).
+    daemon_p.add_argument("--only", choices=("signals", "rest"), default=None,
+                          help="run one part: `signals`, the long computations on the raw files, or `rest`, everything "
+                               "else. Both must run, side by side; without this, one pass does both")
     # All three OPTIONAL, unlike `archive_p`'s own `--nas-root`/`--host`/
     # `--share` below -- Controller ruling F. `archive_session` needs all
     # three to publish anywhere, but the NAS this would publish to does not
@@ -326,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     daemon_p.add_argument("--nwb-fast-headroom-gb", type=float, default=None)
     _add_with_detector(daemon_p)
     _add_nidq_timezone(daemon_p)
+    daemon_defaults = vars(daemon_p.parse_args([]))
 
     nwb_p = subparsers.add_parser("nwb", help="NWB export")
     nwb_sub = nwb_p.add_subparsers(dest="action", required=True)
@@ -1016,6 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         from wl_xsavefile.schema import nwb as nwb_schema
 
         from wl_xsavefile.archive import scratch
+        from wl_xsavefile.archive.in_use import InUse
         from wl_xsavefile.nwb.gather import readiness
         from wl_xsavefile.nwb.lock import Busy, exclusive
         from wl_xsavefile.schema import request as request_schema
@@ -1063,11 +1077,20 @@ def main(argv: list[str] | None = None) -> int:
         except Busy as busy:
             print(f"{busy}; try again when it finishes")
             return 1
+        except InUse as held:
+            print(f"{held.filename} {held.strerror}: rehydrate the session when that is done (wlxsf rehydrate)")
+            return 1
 
     if args.group == "daemon":
         from wl_xsavefile.daemon import run_once
         from wl_xsavefile.nwb.publish import Share
 
+        if args.only == "signals":
+            # An option that does nothing would be taken for one that does.
+            idle = [f"--{name.replace('_', '-')}" for name, value in vars(args).items()
+                    if name not in ("group", "prefix", "only") and value != daemon_defaults[name]]
+            if idle:
+                parser.error(f"--only signals takes no {', '.join(idle)}: give it to --only rest")
         _set_nidq_timezone(parser, args)
         if args.auto_reclaim and args.nas_root is None:
             # It frees only what the NAS's artifact is proven to hold.
@@ -1095,7 +1118,8 @@ def main(argv: list[str] | None = None) -> int:
         # quietly, and every NWB then waits on it for ever (the U'n'Eye
         # review's minor 3). A half-installed host is stopped before a pass,
         # with the install that fixes it, rather than left to run around it.
-        unavailable = registry.unavailable_detectors()
+        # The part `signals` runs none.
+        unavailable = {} if args.only == "signals" else registry.unavailable_detectors()
         if unavailable:
             for name, why in unavailable.items():
                 print(f"refusing to run: {name}: {why}")
@@ -1106,6 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
 
             behaviour_config = BehaviourConfig(root=args.behaviour_root, timeout_s=args.behaviour_timeout,
                                                slow=shares.get("slow"), fast=shares.get("fast"))
+        from wl_xsavefile.running import AlreadyRunning, Lost
         from wl_xsavefile.schema.systems_enum import SchemaBehind
 
         # `run_once` asks first itself (`schema/systems_enum.py`); its refusal
@@ -1115,18 +1140,25 @@ def main(argv: list[str] | None = None) -> int:
                 prefix=args.prefix, nas_root=args.nas_root, host=args.host, share=args.share,
                 nwb_root=args.nwb_root, nwb_slow=shares.get("slow"), nwb_fast=shares.get("fast"),
                 auto_reclaim=args.auto_reclaim,
-                behaviour=behaviour_config, auto_analyse=args.auto_analyse,
+                behaviour=behaviour_config, auto_analyse=args.auto_analyse, only=args.only,
             )
-        except SchemaBehind as behind:
-            print(f"refusing to run: {behind}")
+        except (AlreadyRunning, SchemaBehind) as why:
+            print(f"refusing to run: {why}")
+            return 1
+        except Lost as why:
+            print(f"stopped before its end: {why}")
             return 1
         print(f"populated: {report['populated']}")
         print(f"stale jobs reaped: {report['stale_jobs_reaped']}")
+        if report.get("jobs_put_back"):
+            print(f"jobs of ended processes put back: {report['jobs_put_back']}")
         print(f"freed sessions skipped: {report['freed_skipped']}")
         if report.get("auto_reclaimed") is not None:
             print(f"freed automatically: {report['auto_reclaimed']}")
         if report.get("nas_left") is not None:
             print(f"left the NAS: {report['nas_left']}")
+        if args.only == "signals":
+            return _print_errors(report)
         # `None`, not `0`: `run_once` returns `None` specifically when
         # archival was never configured, so this is never collapsed into the
         # same line a genuinely-ran-and-found-nothing pass would print --
@@ -1158,13 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"behaviour results: {report['behaviour']}")
         if report.get("behaviour_queued") is not None:
             print(f"behaviour jobs queued: {report['behaviour_queued']}")
-        if report["errors"]:
-            print("errors:")
-            for err in report["errors"]:
-                print(f"  {err}")
-        else:
-            print("errors: none")
-        return 0
+        return _print_errors(report)
 
     if args.group == "behaviour":
         # `wlxsf behaviour rerun` (design spec section 5.5): one more `auto`

@@ -176,6 +176,7 @@ def test_a_later_stretch_of_wl_xeyes_borrows_no_rig_map(xeyes, signal):
 def test_a_wl_xeyes_file_carries_both_signals_maps(daemon_module, prefix, tmp_path_factory):
     from tests.schema.frozen_cases import eye_maps_file
     from wl_xsavefile.nwb.build import build
+    from wl_xsavefile.nwb.layout import LAYOUT
     from wl_xsavefile.nwb.read_layouts.declared import findings, load
 
     session = new_animal().session()
@@ -183,7 +184,7 @@ def test_a_wl_xeyes_file_carries_both_signals_maps(daemon_module, prefix, tmp_pa
                                            session, XEYES)
     built = build(activation, tmp_path_factory.mktemp("eye-maps-xeyes-nwb"))
     assert built.status == "written", (built.reason, built.findings)
-    assert findings(built.path, load(6)) == []
+    assert findings(built.path, load(LAYOUT)) == []
     with h5py.File(built.path, "r") as handle:
         behavior = handle["/processing/behavior"]
         for name in ("eye_calibration", "calibration_coarse"):
